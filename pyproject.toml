@@ -21,4 +21,4 @@ testpaths = ["tests"]
 addopts = "--import-mode=importlib"
 
 [tool.setuptools.package-data]
-skyseed = ["**/*.md", "**/*.c", "**/*.h"]
+skyseed = ["**/*.md", "**/*.c", "**/*.h", "**/*.pl"]
