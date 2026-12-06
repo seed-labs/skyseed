@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import secrets
+import subprocess
 import time
 
 from .netlink import RouteSocket
@@ -71,7 +72,12 @@ class InstructionExecutor:
             node = {"target": target, "namespace": namespace, "socket": channel,
                     "interfaces": {}, "local": {}, "injection": set(), "identity_index": None}
             self.nodes[identity] = node
-            channel.create_dummy("ssidentity")
+            try:
+                channel.create_dummy("ssidentity")
+            except FileExistsError:
+                # A stopped/restarted deployment can keep the netns (and this
+                # dummy) from the previous run; reuse it instead of failing.
+                pass
             index = channel.link_index("ssidentity")
             node["identity_index"] = index
             channel.address(index, target["identity_address"], exclusive=True)
@@ -160,8 +166,38 @@ class InstructionExecutor:
             del self.links[_resource(parameters)]
         elif opcode == "linux.route":
             self._route_intent(identity, parameters)
+        elif opcode == "nat.masquerade":
+            self._apply_nat(node, parameters)
         else:
             raise ValueError(f"unsupported physical instruction: {opcode}")
+
+    def _apply_nat(self, node, parameters):
+        """Install an idempotent MASQUERADE rule in the node's namespace.
+
+        The kernel exposes NAT as a netfilter table rather than through
+        rtnetlink, so this is the one instruction that shells out.  Two backends
+        exist in an Ubuntu container: ``iptables-legacy`` (xtables) and the
+        nf_tables shim.  The shim fails to resolve the MASQUERADE extension on
+        some kernels even when nf_nat itself is built in, so the plan names the
+        backend it wants and legacy is the default.
+        """
+        source, egress = parameters["source"], parameters["egress"]
+        binary = "iptables-legacy" if parameters.get("backend", "legacy") == "legacy" else "iptables"
+        check = [binary, "-t", "nat", "-C", "POSTROUTING", "-s", source, "-o", egress, "-j", "MASQUERADE"]
+        original = os.open("/proc/self/ns/net", os.O_RDONLY)
+        try:
+            _setns(node["namespace"])
+            if subprocess.run(check, capture_output=True).returncode == 0:
+                return
+            create = list(check)
+            create[create.index("-C")] = "-A"
+            result = subprocess.run(create, capture_output=True, text=True)
+            if result.returncode != 0:
+                raise RuntimeError("nat.masquerade failed for {} on {}: {}".format(
+                    source, egress, (result.stderr or result.stdout).strip()))
+        finally:
+            _setns(original)
+            os.close(original)
 
     def _local(self, identity, prefix, add):
         node = self.nodes[identity]

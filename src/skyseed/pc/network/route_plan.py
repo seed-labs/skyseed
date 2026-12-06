@@ -14,6 +14,10 @@ class RouteOperation:
     node_id: str
     kind: str
     rule: ForwardingRule
+    # The handover intent that caused this rule change, if any.  Several UTs
+    # can activate in one batch, so the marker names the intent and the Runner
+    # gates each instruction on that intent's own adoption outcome.
+    source_handover: str | None = None
 
     def __post_init__(self):
         object.__setattr__(self, "timestamp", utc_time(self.timestamp))

@@ -66,17 +66,18 @@ def ut_config(scenario: Scenario, *, key: str, control_port: int = UT_CONTROL_PO
               orbits: dict[str, dict] | None = None,
               min_elevation_deg: float = 5.0,
               hysteresis_deg: float = 2.0,
-              assignment_interval_s: float = 5.0) -> dict[str, Any]:
+              assignment_interval_s: float = 5.0,
+              leased_address: bool = False) -> dict[str, Any]:
     ut = scenario.ut
     config = {
         "role": "ut",
         "ut_id": ut.node_id,
         "zone": "zone-a",
         "key": key,
-        # The service address is the source of every control message: using the
-        # access address instead fails, because the GS has no route back to the
-        # access network (measured, contract §6.3).
-        "control_address": ut.service_address,
+        # With a lease the terminal has no address until the anchor GS offers
+        # one, so the static value is a placeholder rather than a source address.
+        "control_address": None if leased_address else ut.service_address,
+        "leased_address": leased_address,
         "control_port": control_port,
         "default_satellite": ut.default_satellite,
         "service_iface": "svc",
@@ -111,8 +112,8 @@ def ut_config(scenario: Scenario, *, key: str, control_port: int = UT_CONTROL_PO
 def gs_config(scenario: Scenario, plan: LabelPlan, *, key: str,
               control_port: int = GS_CONTROL_PORT,
               handover_lead: float = 3.0, decision_margin: float = 0.2,
-              lease_seconds: int = 60) -> dict[str, Any]:
-    return {
+              lease_seconds: int = 60, address_pool: dict | None = None) -> dict[str, Any]:
+    config = {
         "role": "gs",
         "gs_id": scenario.anchor,
         "key": key,
@@ -140,6 +141,11 @@ def gs_config(scenario: Scenario, plan: LabelPlan, *, key: str,
             for satellite, address in scenario.backbone.satellite_addresses.items()
         },
     }
+    if address_pool is not None:
+        # The anchor leases terminal addresses from this pool; the static map
+        # above stays as the fallback for scenarios without a pool.
+        config["address_pool"] = dict(address_pool)
+    return config
 
 
 def satellite_config(scenario: Scenario, plan: LabelPlan, satellite: str, *,
@@ -182,7 +188,8 @@ def build_configs(scenario: Scenario, plan: LabelPlan, *, key: str | None = None
                   orbits: dict[str, dict] | None = None,
                   min_elevation_deg: float = 5.0,
                   hysteresis_deg: float = 2.0,
-                  assignment_interval_s: float = 5.0) -> dict[str, Any]:
+                  assignment_interval_s: float = 5.0,
+                  address_pool: dict | None = None) -> dict[str, Any]:
     """All agent configs for one build, sharing one key and one label index.
 
     ``corrupt_key_for`` is a fault-injection hook: these satellites get a key
@@ -203,8 +210,9 @@ def build_configs(scenario: Scenario, plan: LabelPlan, *, key: str | None = None
         "ut": ut_config(scenario, key=shared_key, zone_point=zone_point,
                         orbits=orbits, min_elevation_deg=min_elevation_deg,
                         hysteresis_deg=hysteresis_deg,
-                        assignment_interval_s=assignment_interval_s),
-        "gs": gs_config(scenario, plan, key=shared_key),
+                        assignment_interval_s=assignment_interval_s,
+                        leased_address=address_pool is not None),
+        "gs": gs_config(scenario, plan, key=shared_key, address_pool=address_pool),
         "satellites": {
             satellite: satellite_config(
                 scenario, plan, satellite,

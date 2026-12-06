@@ -4,6 +4,7 @@ import heapq
 from itertools import count
 
 from ..pc.compiler.physical_plan import PhysicalPlan
+from ..pc.handover import HandoverPlan
 
 
 @dataclass
@@ -21,6 +22,38 @@ def instruction_record(instruction):
     parameters.pop("data", None)
     return {"opcode": instruction.opcode, "node_id": instruction.node_id,
             "parameters": parameters, "requires": list(instruction.requires)}
+
+
+def gated_instructions(instructions, marked, decision):
+    """Instructions to publish for one node, and the positions withheld.
+
+    marked holds (index, handover_id) pairs and decision maps each handover id
+    to its adoption status.  An intent gates only the instructions it caused,
+    and only when that intent was not adopted; the rest of the batch - ordinary
+    churn or another UT's accepted intent - is published regardless.
+    """
+    if not marked:
+        return list(instructions), ()
+    adopted = {handover for handover, status in (decision or {}).items() if status == "adopted"}
+    withheld = tuple(sorted(index for index, handover in marked if handover not in adopted))
+    if not withheld:
+        return list(instructions), ()
+    excluded = set(withheld)
+    return [item for index, item in enumerate(instructions) if index not in excluded], withheld
+
+
+def handover_batches(plans):
+    """Recognise the handover stream and yield its intents.
+
+    Step 2 of the S4 integration proves the file loads and is identified as a
+    handover stream; the Runner records that it skipped consumption instead of
+    failing on an unknown plan type.  Consumption (prepare_at scheduling and
+    adoption) arrives in step 3, and only this function is expected to change.
+    """
+    for plan in plans:
+        if not isinstance(plan, HandoverPlan):
+            raise TypeError("handover plan file contains a non-handover record")
+        yield plan
 
 
 class PlanQueue:

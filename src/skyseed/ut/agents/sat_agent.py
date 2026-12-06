@@ -47,6 +47,10 @@ class SatelliteAgent:
         self.units: dict[str, dict] = {}
         # Per-UT list of cancelled handovers, so a late DRAIN_NOTICE is ignored.
         self.cancelled: dict[str, dict[str, float]] = {}
+        # Control-plane relay (the RRC-signalling analogue): a terminal without a
+        # service address reaches its anchor through the satellite it is attached
+        # to, so the satellite remembers where to hand the answer back.
+        self.relay_targets: dict[str, tuple] = {}
 
     # --------------------------------------------------------------- helpers
     def log(self, event: str, **fields) -> None:
@@ -123,7 +127,7 @@ class SatelliteAgent:
 
         def fail(reason: str):
             self.log("prepare_failed", ut=ut, handover=handover, reason=reason)
-            for address in (self._ut_control(payload), tuple(self.config["gs_control"])):
+            for address in (self._ut_control(payload), self.gs_for(ut)):
                 if address:
                     self._send_checked(
                         self._prepared(ut, handover, False, reason=reason), address)
@@ -140,7 +144,7 @@ class SatelliteAgent:
         if iface is None:
             return fail("address_not_local")
 
-        label = int(self.config["label"])
+        label = self.label_for(ut)
         self._run(self._delivery_command(label, address, iface))
 
         gs_ok = self.probe_gs(handover)
@@ -159,7 +163,7 @@ class SatelliteAgent:
 
         reply = self._prepared(ut, handover, True, activate_at,
                                self.config.get("addresses", {}).get(iface, ""))
-        for target in (self._ut_control(payload), tuple(self.config["gs_control"])):
+        for target in (self._ut_control(payload), self.gs_for(ut)):
             if target:
                 self._send_checked(reply, target)
         return None
@@ -179,6 +183,16 @@ class SatelliteAgent:
         if reason:
             payload["reason"] = reason
         return protocol.build(protocol.PREPARED, ut, payload, handover=handover)
+
+    def label_for(self, ut: str) -> int:
+        """This terminal's downlink label, as allocated by *its* anchor."""
+        labels = self.config.get("labels") or {}
+        return int(labels.get(ut, self.config["label"]))
+
+    def gs_for(self, ut: str) -> tuple:
+        """The anchor that owns ``ut``; one satellite may serve several."""
+        by_ut = self.config.get("gs_by_ut") or {}
+        return tuple(by_ut.get(ut) or self.config["gs_control"])
 
     def _ut_control(self, payload: dict):
         address = payload.get("ut_access_address")
@@ -269,6 +283,12 @@ class SatelliteAgent:
     # ------------------------------------------------------------------ entry
     def on_message(self, message):
         handler = {
+            # Control-plane relay: registration happens before any business
+            # address exists, so it travels through the serving satellite.
+            protocol.REGISTER: self.on_relay_uplink,
+            protocol.CONFIRM: self.on_relay_uplink,
+            protocol.OFFER: self.on_relay_downlink,
+            protocol.READY: self.on_relay_downlink,
             protocol.PREPARE: self.on_prepare,
             protocol.PREPARED: None,
             protocol.DRAIN_NOTICE: self.on_drain_notice,
@@ -277,6 +297,38 @@ class SatelliteAgent:
             protocol.PROBE: self.on_probe,
         }.get(message.get("type"))
         return handler(message) if handler else None
+
+    # ------------------------------------------------------- control relay
+    def on_relay_uplink(self, message):
+        """Terminal -> anchor, over the backbone.
+
+        The access address rides in the message because the terminal has no
+        service address yet, and this satellite is the only node that sees it.
+        """
+        ut = message["ut"]
+        address = (message.get("payload") or {}).get("access_address")
+        if address:
+            self.relay_targets[ut] = (address, int(self.config.get("ut_control_port", 9101)))
+        else:
+            self.log("relay_no_route", ut=ut, type=message.get("type"), reason="no_access_address")
+        target = self.gs_for(ut)
+        self.log("relay_uplink", ut=ut, type=message.get("type"),
+                 to="{}:{}".format(target[0], target[1]))
+        self.transport.send(message, target)
+        return None
+
+    def on_relay_downlink(self, message):
+        """Anchor -> terminal, back over the access link."""
+        ut = message["ut"]
+        target = self.relay_targets.get(ut)
+        if target is None:
+            self.log("relay_downlink_dropped", ut=ut, type=message.get("type"),
+                     reason="unknown_terminal")
+            return None
+        self.log("relay_downlink", ut=ut, type=message.get("type"),
+                 to="{}:{}".format(target[0], target[1]))
+        self.transport.send(message, target)
+        return None
 
     def on_probe(self, message):
         return protocol.build(protocol.PROBE_ACK, message["ut"], {},

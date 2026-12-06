@@ -246,7 +246,12 @@ class UTAgent:
     def on_offer(self, message: dict, address) -> None:
         payload = message["payload"]
         self.session = payload["session"]
+        # The terminal does not know its address before this point: the anchor GS
+        # leases it (the UPF-style allocator), and the OFFER carries the result.
         self.service_address = payload["service_address"]
+        print("IP assigned by GS: {}".format(self.service_address), flush=True)
+        self.log("ip_assigned", by="gs", session=self.session,
+                 service_address=self.service_address)
         # The service address lives on a dummy so it survives link changes.
         self._run("ip link add svc type dummy 2>/dev/null || true")
         self._run("ip addr replace {}/32 dev svc".format(self.service_address))

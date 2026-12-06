@@ -15,6 +15,7 @@ absolute moments and the receive loop wakes up for them.
 from __future__ import annotations
 
 import argparse
+import ipaddress
 import json
 import subprocess
 import sys
@@ -40,6 +41,41 @@ class GSService:
         self._log_sink = log
         self.sessions: dict[str, dict] = {}
         self.handovers: dict[str, dict] = {}
+        # Terminal addresses are leased, not configured: one lease per terminal,
+        # kept for the whole run so a re-register after a restart is idempotent.
+        self.leases: dict[str, str] = {}
+
+    # ------------------------------------------------------------ addressing
+    def address_pool(self) -> dict | None:
+        return self.config.get("address_pool")
+
+    def allocate(self, ut: str) -> str:
+        """Lease one address per terminal from the pool (the UPF-side allocator).
+
+        The first free host in ``first..last`` is handed out; a terminal that
+        already holds a lease gets the same address back, which is what makes a
+        retried REGISTER safe.  Without a pool this falls back to the static map
+        so single-terminal scenarios keep working unchanged.
+        """
+        pool = self.address_pool()
+        if pool is None:
+            return self.config["service_addresses"][ut]
+        if ut in self.leases:
+            return self.leases[ut]
+        network = ipaddress.IPv4Network(pool["prefix"], strict=False)
+        first = int(pool.get("first", 10))
+        last = int(pool.get("last", 250))
+        held = set(self.leases.values())
+        for host in network.hosts():
+            if not first <= int(str(host).rsplit(".", 1)[1]) <= last:
+                continue
+            address = str(host)
+            if address not in held:
+                self.leases[ut] = address
+                self.log("address_assigned", ut=ut, service_address=address,
+                         pool=str(network), first=first, last=last)
+                return address
+        raise RuntimeError("address pool {} exhausted for {}".format(network, ut))
 
     # ------------------------------------------------------------------ util
     def log(self, event: str, **fields) -> None:
@@ -83,7 +119,12 @@ class GSService:
     # ------------------------------------------------------------ registration
     def on_register(self, message):
         ut = message["ut"]
-        service = self.config["service_addresses"][ut]
+        existing = self.sessions.get(ut)
+        if existing is not None and self._clock() < existing.get("lease_expiry", 0.0):
+            # A retried REGISTER must not consume a second address.
+            service = existing["service_address"]
+        else:
+            service = self.allocate(ut)
         serving = self.config["initial_satellite"]
         satellite = self.satellite(serving)
         session_id = "s-{}-{}".format(ut, int(self._clock() * 1000))

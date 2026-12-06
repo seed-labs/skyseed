@@ -10,9 +10,12 @@ from threading import Thread
 import time
 
 from ..pc.compiler.bpf.compile_program import compile_label_program
+from ..pc.handover import validate_handovers
+from ..pc.plan_file import load_plans
 from .deployment import Deployment
 from .execution_process import CommandChannel
-from .plan_queue import PlanQueue, instruction_record
+from .handover_schedule import HandoverSchedule
+from .plan_queue import PlanQueue, gated_instructions, handover_batches, instruction_record
 
 
 class _Journal:
@@ -79,12 +82,24 @@ class Runner:
     interval and leaves the last network state in place until close(). stop()
     ends scheduling early after the current call, retaining actual receipts.
     """
-    def __init__(self, plans, deployment, *, output, store=None, program=None):
+    def __init__(self, plans, deployment, *, output, store=None, program=None,
+                 handover_plans=None, handover_key=None, alternate_plans=None):
         self.deployment = deployment if isinstance(deployment, Deployment) else Deployment(deployment)
         self.output = Path(output)
         self.output.mkdir(parents=True, exist_ok=True)
         self.store, self.program = store, program
+        self._handover_plans = handover_plans
+        self._handover_key = handover_key
+        self._handover = None
+        self._handover_activations = {}
+        self._handover_decisions = {}
         self._plans = iter(plans)
+        self._alternate_source = alternate_plans
+        self._alt_plans = None
+        self._alt_queue = PlanQueue()
+        self._alt_plan = None
+        self._alt_done = False
+        self._switch_time = None
         self._channel = self._journal = self._loader = self._next = None
         self._pending = []
         self._plan_queue = PlanQueue()
@@ -107,7 +122,7 @@ class Runner:
 
     def _receive(self, horizon):
         """Decode ahead independently; an unavailable successor blocks no known work."""
-        if self._next is not None and self._next.done():
+        if self._switch_time is None and self._next is not None and self._next.done():
             plan = self._next.result()
             if plan is None:
                 self._plan_queue.finish()
@@ -118,6 +133,57 @@ class Runner:
                 self._next = self._loader.submit(self._read)
         while self._plan_queue.timestamp is not None and self._plan_queue.timestamp <= horizon:
             self._enqueue(self._plan_queue.pop())
+        if self._switch_time is not None:
+            self._receive_alternate(horizon)
+
+    def _receive_alternate(self, horizon):
+        """Feed the alternate branch from the switch point onwards.
+
+        The alternate file is read from its start so each stream's initial
+        state handling stays intact; groups before the switch instant are
+        discarded because that part of the timeline already ran.
+        """
+        if self._alt_plans is None:
+            return
+        while not self._alt_done:
+            if self._alt_plan is None:
+                try:
+                    self._alt_plan = next(self._alt_plans)
+                except StopIteration:
+                    self._alt_done = True
+                    self._alt_queue.finish()
+                    break
+            if self._alt_plan.start_time > horizon:
+                break
+            self._alt_queue.accept(self._alt_plan)
+            self._alt_plan = None
+        while (self._alt_queue.timestamp is not None
+               and self._alt_queue.timestamp < self._switch_time):
+            self._alt_queue.pop()
+        while (self._alt_queue.timestamp is not None
+               and self._alt_queue.timestamp <= horizon):
+            self._enqueue(self._alt_queue.pop())
+        if self._alt_done and not self._alt_queue.pending:
+            self._exhausted = True
+
+    def _schedule_switch(self, switch_time):
+        """Move future batches onto the alternate branch after a rejection."""
+        if self._alt_plans is None or self._switch_time is not None:
+            return
+        self._switch_time = switch_time
+        kept, dropped = [], []
+        for entry in self._plan_queue.pending:
+            (kept if entry[0] < switch_time else dropped).append(entry)
+        self._plan_queue.pending = kept
+        # Prepared-but-unpublished states from the old branch must go too.
+        self._pending = [state for state in self._pending
+                         if state["group"].timestamp < switch_time]
+        if self._publication is not None:
+            selected = self._publication.get("selected") or []
+            if any(state["group"].timestamp >= switch_time for state, _ in selected):
+                self._publication = None
+        self._record("track_switch", source="alternate",
+                     switch_time=switch_time.isoformat(), dropped_batches=len(dropped))
 
     def _known_through(self, timestamp):
         if self._exhausted or self._plan_queue.previous_start >= timestamp:
@@ -129,10 +195,18 @@ class Runner:
 
     def _enqueue(self, group):
         self._serial += 1
-        by_node = {}
+        by_node, marks = {}, {}
         for operation in group.routes:
-            by_node.setdefault(operation.target, []).extend(
+            node = operation.target
+            base = len(by_node.get(node, ()))
+            flagged = []
+            for offset, instruction in enumerate(operation.instructions):
+                if instruction.source_handover:
+                    flagged.append((base + offset, instruction.source_handover))
+            by_node.setdefault(node, []).extend(
                 instruction_record(item) for item in operation.instructions)
+            if flagged:
+                marks.setdefault(node, []).extend(flagged)
         state = {
             "group": group,
             "id": self._serial,
@@ -140,6 +214,9 @@ class Runner:
             "links_done": False,
             "remaining": set(by_node),
             "instructions": by_node,
+            "handover_marks": marks,
+            "handover_gated": {},
+            "published_counts": {},
             "versions": {},
             "started_nodes": set(),
             "link_remaining": [
@@ -181,6 +258,77 @@ class Runner:
                      nodes=len(group.targets), link_operations=len(group.links), route_operations=len(group.routes))
         yield
 
+    def _load_handover_plans(self):
+        """Verify and schedule the handover stream; no data-plane work here.
+
+        Signatures are checked at load, and overlapping intents for one UT are
+        rejected individually: the earlier intent stays accepted so one bad
+        record cannot discard the batch.
+        """
+        source = self._handover_plans
+        if source is None:
+            return
+        path = Path(source)
+        if not path.exists():
+            return
+        records = list(handover_batches(load_plans(path)))
+        accepted, rejected = validate_handovers(records, self._handover_key)
+        self._handover = HandoverSchedule(accepted, reader=self._read_adoption)
+        self._handover_activations = {}
+        for plan in accepted:
+            self._handover_activations.setdefault(plan.activate_at, {})[plan.handover_id] = plan.attempt
+        self._record("handover_plan_loaded", path=str(path), count=len(records),
+                     accepted=len(accepted),
+                     rejected=[{"handover_id": plan.handover_id, "attempt": plan.attempt,
+                                "reason": reason} for plan, reason in rejected])
+
+    def _read_adoption(self, plan):
+        """Read one adoption result from the Store; absent means "not yet"."""
+        if self.store is None:
+            return None
+        try:
+            return self.store.get(f"adoption/{plan.handover_id}/{plan.attempt}")
+        except OSError:
+            return None
+
+    def _advance_handover(self, now):
+        """Emit trigger/adoption events due at the current monotonic instant."""
+        schedule = self._handover
+        if not schedule:
+            return
+        plan_now = self.start_time + timedelta(seconds=now - self.origin)
+        for event in schedule.advance(plan_now):
+            fields = {"handover_id": event.handover_id, "attempt": event.attempt,
+                      "target_sat": event.target_sat}
+            if event.status is not None:
+                fields["status"] = event.status
+            if event.reason is not None:
+                fields["reason"] = event.reason
+            if event.kind == "handover_adoption":
+                self._handover_decisions[(event.handover_id, event.attempt)] = event.status
+                fields["decision"] = event.status
+            self._record(event.kind, **fields)
+            if event.kind == "handover_adoption" and event.status != "adopted":
+                # Batches compiled after this instant assume the switch never
+                # happened; the alternate branch was compiled that way.
+                # Switch at the activation instant: the decision is known
+                # ~2 s earlier, and taking the alternate batch for that instant
+                # keeps the two branches from disagreeing about churn.
+                self._schedule_switch(plan_now)
+
+    def _handover_decision(self, timestamp):
+        """Outcome of every intent activating at this batch, keyed by handover.
+
+        Values stay None until the decision exists.  Marked tables are prepared
+        only once every value is known, so a rejected intent removes its
+        instructions before any table is built.
+        """
+        keys = self._handover_activations.get(timestamp)
+        if not keys:
+            return None
+        return {handover_id: self._handover_decisions.get((handover_id, attempt))
+                for handover_id, attempt in keys.items()}
+
     def prepare(self):
         if self._prepared:
             raise RuntimeError("Runner has already been prepared")
@@ -191,6 +339,9 @@ class Runner:
         self._plan_queue.accept(first)
         self.start_time = first.start_time
         self._journal = _Journal(self.output / "execution.jsonl", self.store)
+        self._load_handover_plans()
+        if self._alternate_source is not None:
+            self._alt_plans = iter(load_plans(Path(self._alternate_source)))
         begun = time.monotonic()
         try:
             self._loader = ThreadPoolExecutor(max_workers=1, thread_name_prefix="skyseed-plan-reader")
@@ -265,12 +416,28 @@ class Runner:
 
     def _prepare_node(self, state, node):
         job = f"table-{state['id']}-{node}"
-        self._channel.request("prepare_node", job=job, node=node, instructions=state["instructions"][node])
+        marked = state["handover_marks"].get(node, ())
+        outcome = self._handover_decision(state["group"].timestamp) if marked else None
+        instructions, withheld = gated_instructions(state["instructions"][node], marked, outcome)
+        if marked:
+            state["handover_gated"][node] = list(withheld)
+            attempts = self._handover_activations.get(state["group"].timestamp) or {}
+            dropped_by_handover = {}
+            for index, handover in marked:
+                if index in withheld:
+                    label = "%s#%s" % (handover, attempts.get(handover))
+                    dropped_by_handover[label] = dropped_by_handover.get(label, 0) + 1
+            self._record("handover_gate", scheduled=state["group"].timestamp.isoformat(),
+                         node=node, decisions=outcome, marked=len(marked),
+                         dropped=len(withheld), by_handover=dropped_by_handover,
+                         remaining=len(instructions))
+        self._channel.request("prepare_node", job=job, node=node, instructions=instructions)
         yield
         while True:
             result = self._channel.request("step", job=job)["result"]
             if result["done"]:
                 state["versions"][node] = result["value"]
+                state["published_counts"][node] = len(instructions)
                 self._record("prepared", scheduled=state["group"].timestamp.isoformat(),
                              node=node, version=result["value"], completed=time.monotonic())
                 self._busy_nodes.remove(node)
@@ -281,6 +448,14 @@ class Runner:
         earlier = set()
         prepared = {}
         for state in self._pending:
+            decisions = self._handover_decision(state["group"].timestamp)
+            if (state["handover_marks"] and decisions is not None
+                    and any(status is None for status in decisions.values())):
+                # A marked table must be prepared exactly once: the helper applies
+                # instructions to retained node state, so preparing a full table
+                # first would overwrite the rule a rejection has to keep.
+                earlier.update(state["remaining"])
+                continue
             for node in state["remaining"]:
                 if (state["ready"] and node not in earlier and node not in self._busy_nodes
                         and node not in state["started_nodes"] and prepared.get(node, 0) < 2):
@@ -332,14 +507,40 @@ class Runner:
 
     def _publish(self, generation, selected):
         response = self._channel.request("publish", generation=generation)
-        adoptions = []
+        adoptions, handover = [], None
         for state, nodes in selected:
             state["remaining"].difference_update(nodes)
             ordered_nodes = sorted(nodes)
-            counts = {node: len(state["instructions"][node]) for node in ordered_nodes}
-            adoptions.append({"scheduled": state["group"].timestamp.isoformat(),
-                              "nodes": ordered_nodes, "instruction_counts": counts})
-        self._record("route", generation=generation, adoptions=adoptions,
+            counts = {node: state["published_counts"].get(node, len(state["instructions"][node]))
+                      for node in ordered_nodes}
+            adoption = {"scheduled": state["group"].timestamp.isoformat(),
+                        "nodes": ordered_nodes, "instruction_counts": counts}
+            # A receipt count alone cannot tell the attachment which planned
+            # instruction was withheld; name the positions explicitly.
+            applied, dropped = {}, {}
+            for node in ordered_nodes:
+                marks = state["handover_marks"].get(node, ())
+                if not marks:
+                    continue
+                withheld = set(state["handover_gated"].get(node, ()))
+                kept = [[index, handover] for index, handover in marks if index not in withheld]
+                gone = [[index, handover] for index, handover in marks if index in withheld]
+                if kept:
+                    applied[node] = kept
+                if gone:
+                    dropped[node] = gone
+            if applied:
+                adoption["handover_applied"] = applied
+            if dropped:
+                adoption["handover_dropped"] = dropped
+            intents = self._handover_activations.get(state["group"].timestamp) or {}
+            if (applied or dropped) and intents:
+                handover = [{"handover_id": handover_id, "attempt": attempt,
+                             "status": self._handover_decisions.get((handover_id, attempt)),
+                             "scheduled": state["group"].timestamp.isoformat()}
+                            for handover_id, attempt in sorted(intents.items())]
+            adoptions.append(adoption)
+        self._record("route", generation=generation, adoptions=adoptions, handover=handover,
                      started=response["started"], activated=response["result"]["activated"],
                      completed=response["completed"])
         previous = response["result"]["previous"]
@@ -384,6 +585,7 @@ class Runner:
             horizon = self.start_time + timedelta(seconds=time.monotonic() - self.origin + 30)
             self._receive(horizon)
             now = time.monotonic()
+            self._advance_handover(now)
             for state in self._pending:
                 if self._stop_requested or self._due(state) > now:
                     break

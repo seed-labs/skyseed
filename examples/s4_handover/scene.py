@@ -1,4 +1,5 @@
 """Generate selected shells, real GS sites and geographic zones."""
+import os
 from datetime import datetime
 from pathlib import Path
 
@@ -7,7 +8,12 @@ from skyseed import Scene
 
 
 # Select presets here; the rest of the example consumes the saved Scene.
-SHELLS = ("S4",)                  # e.g. ("S5",) or ("S1", "S2", "S3")
+# ``SKYSEED_SHELLS=S5`` selects another preset without editing the file.
+SHELLS = tuple(name.strip() for name in os.environ.get("SKYSEED_SHELLS", "S4").split(",")
+               if name.strip())
+# Accelerated ground tracks for high-frequency handover demos: same altitude and
+# coverage, one orbit per ``SKYSEED_PERIOD_S`` seconds instead of the Kepler period.
+PERIOD_S = float(os.environ["SKYSEED_PERIOD_S"]) if os.environ.get("SKYSEED_PERIOD_S") else None
 
 # Fixed geographic selection, made before calculating coverage or paths.
 STATIONS = {
@@ -32,17 +38,27 @@ def build_scene(shells=SHELLS):
     stations = yaml.safe_load(station_file.read_text())["ground_stations"]
 
     # This example's fixed traffic endpoints; models and UT read this metadata.
+    # ``ut_address`` stays the placeholder shown in displays; the terminal itself
+    # is leased an address from ``ut_pool`` by its anchor GS at registration.
+    # ``SKYSEED_UT_LAT/LON`` place the terminal where the shell actually has
+    # coverage at the epoch (the default Hangzhou site has none for S5).
+    ut_latitude = float(os.environ.get("SKYSEED_UT_LAT", "30.2741"))
+    ut_longitude = float(os.environ.get("SKYSEED_UT_LON", "120.1551"))
     scene = Scene(data={"experiment": {
-        "ut_latitude_deg": 30.2741,
-        "ut_longitude_deg": 120.1551,
-        "ut_address": "192.0.2.2",
-        "selection": "Hangzhou UT location; fixed before route calculation",
+        "ut_latitude_deg": ut_latitude,
+        "ut_longitude_deg": ut_longitude,
+        "ut_address": os.environ.get("SKYSEED_UT_ADDRESS", "192.0.2.2"),
+        "ut_pool": os.environ.get("SKYSEED_UT_POOL", "192.0.2.0/24"),
+        "selection": "UT site ({:.4f}, {:.4f}); fixed before route calculation".format(
+            ut_latitude, ut_longitude),
         "ground_station_source": "data/starlink/ground_stations.yaml, frozen 2026-08-25",
     }})
     scene.create_constellation("Starlink")
     for name in shells:
         settings = dict(presets[name])
         settings["epoch"] = datetime.fromisoformat(settings.pop("epoch_utc"))
+        if PERIOD_S is not None:
+            settings["period_s"] = PERIOD_S
         scene.create_shell(name, constellation="Starlink", **settings)
 
     for region, names in STATIONS.items():
@@ -78,7 +94,9 @@ def containing_zone(scene, latitude, longitude):
 
 
 if __name__ == "__main__":
-    output = Path(__file__).parent / "output/scene"
+    # ``SKYSEED_OUTPUT`` keeps an alternative scene/deployment out of the
+    # tracked ``output/`` tree (e.g. the S5 high-frequency variant).
+    output = Path(os.environ.get("SKYSEED_OUTPUT", Path(__file__).parent / "output")) / "scene"
     output.mkdir(parents=True, exist_ok=True)
     scene = build_scene()
     scene.dump(output / "scene.scene")

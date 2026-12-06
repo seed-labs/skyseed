@@ -47,6 +47,7 @@ class CircularOrbitPositionModel:
                 orbit.raan_deg,
                 satellite.mean_anomaly_deg,
                 shell.epoch,
+                shell.period_s,
             )
         else:
             source = satellite.position_source
@@ -62,6 +63,7 @@ class CircularOrbitPositionModel:
                 data["raan_deg"],
                 data["mean_anomaly_deg"],
                 data["epoch"],
+                data.get("period_s"),
             )
 
         cached = self._elements.get(satellite.node_id)
@@ -70,7 +72,7 @@ class CircularOrbitPositionModel:
             if previous_satellite is satellite and previous_signature == signature:
                 return prepared
 
-        altitude, inclination, raan, phase, epoch = signature
+        altitude, inclination, raan, phase, epoch, period = signature
         if satellite.orbit is None:
             source.validate()
             epoch = utc_time(datetime.fromisoformat(epoch))
@@ -83,7 +85,9 @@ class CircularOrbitPositionModel:
             np.cos(raan) * np.cos(inclination),
             np.sin(inclination),
         ])
-        motion = np.sqrt(EARTH_MU_M3_S2 / radius**3)
+        # A period override is a demo knob: keep the radius (coverage) but let
+        # the shell complete one orbit per period_s instead of the Kepler period.
+        motion = (2 * np.pi / period) if period else np.sqrt(EARTH_MU_M3_S2 / radius**3)
         prepared = (radius, motion, epoch, phase, first, second)
         self._elements[satellite.node_id] = (satellite, signature, prepared)
         return prepared

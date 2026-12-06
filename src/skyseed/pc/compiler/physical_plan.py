@@ -13,6 +13,8 @@ class BackendInstruction:
     node_id: str | None
     parameters: Mapping
     requires: tuple[str, ...] = ()
+    # Handover intent that caused this instruction; never part of the kernel ABI.
+    source_handover: str | None = None
 
     def __post_init__(self):
         object.__setattr__(self, "parameters", MappingProxyType(dict(self.parameters)))

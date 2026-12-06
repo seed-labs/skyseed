@@ -16,13 +16,19 @@ def _link_resource(identity):
 class PlanCompiler:
     def __init__(self, deployment_dir, *, forwarding_backend="bpf",
                  node_address_pool="198.18.0.0/16", endpoint_address_pool="198.19.0.0/16",
-                 link_address_pool="100.64.0.0/10"):
+                 link_address_pool="100.64.0.0/10", nat_translations=()):
         if forwarding_backend not in {"bpf", "linux"}:
             raise ValueError("forwarding_backend must be 'bpf' or 'linux'")
         self.forwarding_backend = forwarding_backend
         self._targets = DeploymentTargets(
             deployment_dir, node_address_pool=node_address_pool,
             endpoint_address_pool=endpoint_address_pool, link_address_pool=link_address_pool)
+        # Centralised translation points, e.g. the anchor GS that masquerades a
+        # terminal zone.  They are compiled into the first physical batch so the
+        # rule exists before any business prefix is published, and so the Runner
+        # (and the control plane) can see that the translation is part of the plan.
+        self._nat = tuple(dict(item) for item in nat_translations)
+        self._nat_emitted = False
 
     @property
     def deployment_id(self):
@@ -95,7 +101,7 @@ class PlanCompiler:
                     instructions.append(BackendInstruction("link.activate", None, target, (resource,)))
             return PhysicalOperation(timestamp, kind, tuple(identity), tuple(instructions))
 
-        def compile_route(timestamp, kind, node_id, rule):
+        def compile_route(timestamp, kind, node_id, rule, source_handover=None):
             use_node(node_id)
             prefix = self._targets.destination(rule.destination)
             destinations[(rule.destination.kind, rule.destination.identity)] = prefix
@@ -133,7 +139,8 @@ class PlanCompiler:
                 opcode = "linux.route"
             # A logical exit is a conditional dependency, not a reason to delay
             # this operation. Missing resources activate the specified drop path.
-            instruction = BackendInstruction(opcode, node_id, parameters)
+            instruction = BackendInstruction(opcode, node_id, parameters,
+                                             source_handover=source_handover)
             return PhysicalOperation(timestamp, kind, node_id, (instruction,))
 
         if isinstance(plan, LinkPlan):
@@ -151,7 +158,8 @@ class PlanCompiler:
             ordered = merge(((op, True) for op in plan.context_operations),
                             ((op, False) for op in plan.operations), key=lambda item: item[0].timestamp)
             for op, is_context in ordered:
-                compiled = compile_route(op.timestamp, op.kind, op.node_id, op.rule)
+                compiled = compile_route(op.timestamp, op.kind, op.node_id, op.rule,
+                                         op.source_handover)
                 target_sequence = context if is_context else operations
                 target_sequence.append(compiled)
             operations, context = tuple(operations), tuple(context)
@@ -159,6 +167,19 @@ class PlanCompiler:
                    "address_pools": tuple(map(str, self._targets.pools[:2])),
                    "destinations": tuple({"kind": kind, "identity": identity, "prefix": prefix}
                                          for (kind, identity), prefix in destinations.items())}
+        if self._nat:
+            targets["nat"] = self._nat
+        if not self._nat_emitted and self._nat:
+            # Emitted once, in the first batch: the translation point is part of
+            # the initial state, not a per-batch operation.
+            nat_operations = []
+            for translation in self._nat:
+                use_node(translation["node"])
+                nat_operations.append(PhysicalOperation(
+                    plan.start_time, "install", translation["node"],
+                    (BackendInstruction("nat.masquerade", translation["node"], translation),)))
+            initial = (*nat_operations, *initial)
+            self._nat_emitted = True
         if self.forwarding_backend == "bpf":
             targets["bpf_program"] = {"abi": ABI, "source": "skyseed.pc.compiler.bpf/label_forwarding.bpf.c",
                                       "publication": "shared-generation",

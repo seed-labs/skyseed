@@ -177,11 +177,13 @@ class Scene:
         return node
 
     def create_constellation(self, name, *, planes=None, satellites_per_plane=None,
-                             altitude_km=None, inclination_deg=None, epoch=None, data=None):
+                             altitude_km=None, inclination_deg=None, epoch=None, data=None,
+                             period_s=None):
         """Create an empty constellation or a uniformly spaced circular shell.
 
         Supplying geometry requires all five construction arguments. The empty
         form supports manually authored shells/orbits without a second API.
+        ``period_s`` optionally overrides the Kepler period for accelerated runs.
         """
         constellation = Constellation(group_id=name, data={} if data is None else data)
         if name in self._groups:
@@ -194,7 +196,8 @@ class Scene:
         pending = Scene()
         pending.add_group(constellation)
         shell = pending.create_shell(f"{name}/shell-0", constellation=name,
-                                     altitude_km=altitude_km, inclination_deg=inclination_deg, epoch=epoch)
+                                     altitude_km=altitude_km, inclination_deg=inclination_deg,
+                                     epoch=epoch, period_s=period_s)
         for plane, (raan, phases) in enumerate(circular_shell_layout(planes, satellites_per_plane)):
             orbit = pending.create_orbit(f"{shell.group_id}/plane-{plane}",
                                          shell=shell.group_id, raan_deg=raan)
@@ -211,17 +214,19 @@ class Scene:
     def create_shell(self, group_id, *, constellation, altitude_km, inclination_deg, epoch,
                      planes=None, satellites_per_plane=None, raan_start_deg=0,
                      phase_start_deg=0, phase_factor=0, orbit_raan_deg=None,
-                     id_prefix=None, first_orbit=1, data=None):
+                     id_prefix=None, first_orbit=1, data=None, period_s=None):
         """Create a shell, optionally generating its circular orbits and satellites.
 
         Supply planes and satellites_per_plane to generate a regular layout.
         With neither count, create an empty shell for individually authored orbits.
         Numbering and id_prefix affect identity only, never orbital geometry.
+        ``period_s`` overrides the Kepler period without changing the radius.
         """
         _number(altitude_km, "altitude_km", 0)
         shell = SatelliteShell(
             group_id=group_id, constellation=self._group(constellation, Constellation),
             altitude_m=altitude_km * 1000, inclination_deg=inclination_deg, epoch=epoch,
+            period_s=period_s,
             data={} if data is None else data,
         )
         if planes is None and satellites_per_plane is None:
@@ -310,7 +315,7 @@ class Scene:
                     "parent_id": group.parent_id, "data": group.data}
             if isinstance(group, SatelliteShell):
                 item.update(altitude_m=group.altitude_m, inclination_deg=group.inclination_deg,
-                            epoch=group.epoch.isoformat())
+                            epoch=group.epoch.isoformat(), period_s=group.period_s)
             elif isinstance(group, SatelliteOrbit):
                 item["raan_deg"] = group.raan_deg
             groups.append(item)

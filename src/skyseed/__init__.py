@@ -5,7 +5,7 @@ Importing Scene does not import SEED or start calculation or execution.
 from .scene import Scene
 
 __all__ = ["Scene", "SkyEmulator", "SkyBase", "SkyAS", "PlanningControl", "PlanCompiler", "save_plans", "load_plans",
-           "Runner", "Deployment", "Store"]
+           "HandoverPlan", "HandoverPlanError", "UtAccessPlan", "GS_CONTROL_PORT", "Runner", "Deployment", "Store"]
 
 
 def __getattr__(name):
@@ -15,7 +15,8 @@ def __getattr__(name):
     if name == "Store":
         from .store import Store
         return Store
-    if name in {"PlanningControl", "PlanCompiler", "save_plans", "load_plans"}:
+    if name in {"PlanningControl", "PlanCompiler", "save_plans", "load_plans",
+                "HandoverPlan", "HandoverPlanError", "UtAccessPlan", "GS_CONTROL_PORT"}:
         from . import pc
         return getattr(pc, name)
     if name in {"SkyEmulator", "SkyBase", "SkyAS"}:

@@ -11,12 +11,16 @@ from .physical import LinkCandidate
 from .physical.physical_results import utc_time
 from .link import ConnectionCandidate, LinkProperties, LinkConfiguration, LinkOperation, LinkPlan
 from .network import RouteDestination, LogicalExit, ForwardingRule, RouteOperation, RoutePlan
+from .handover import HandoverPlan, HandoverPlanError
+from .access import UtAccessPlan
 from .compiler.physical_plan import BackendInstruction, PhysicalOperation, PhysicalPlan
 
 
 _FORMAT = "skyseed.plans"
 _VERSION = 1
-_PLAN_TYPES = {LinkPlan: "link", RoutePlan: "route", PhysicalPlan: "physical"}
+_PLAN_TYPES = {LinkPlan: "link", RoutePlan: "route", PhysicalPlan: "physical",
+               HandoverPlan: "handover", UtAccessPlan: "ut_access"}
+_PLAN_KINDS = tuple(_PLAN_TYPES.values())
 
 
 def _data_record(value):
@@ -106,16 +110,33 @@ def _read_rule(record):
 
 
 def _route_operation_record(operation):
-    return {"timestamp": operation.timestamp.isoformat(), "node_id": operation.node_id,
-            "kind": operation.kind, "rule": _rule_record(operation.rule)}
+    record = {"timestamp": operation.timestamp.isoformat(), "node_id": operation.node_id,
+              "kind": operation.kind, "rule": _rule_record(operation.rule)}
+    if operation.source_handover:
+        record["source_handover"] = operation.source_handover
+    return record
 
 
 def _read_route_operation(record):
     return RouteOperation(datetime.fromisoformat(record["timestamp"]), record["node_id"],
-                          record["kind"], _read_rule(record["rule"]))
+                          record["kind"], _read_rule(record["rule"]),
+                          record.get("source_handover") or None)
 
 
 def _plan_record(plan):
+    if isinstance(plan, UtAccessPlan):
+        # A registration input is a single record, not an interval.
+        return {
+            "ut_id": plan.ut_id, "zone": plan.zone,
+            "ut_lat": plan.ut_lat, "ut_lon": plan.ut_lon,
+            "elevation_m": plan.elevation_m,
+            "service_address": plan.service_address,
+            "access_prefix": plan.access_prefix,
+            "ut_access_address": plan.ut_access_address,
+            "satellite_access_address": plan.satellite_access_address,
+            "initial_satellite": plan.initial_satellite,
+            "gs_control": list(plan.gs_control),
+        }
     record = {"start_time": plan.start_time.isoformat(), "end_time": plan.end_time.isoformat()}
     if isinstance(plan, PhysicalPlan):
         record.update({"stream": plan.stream, "forwarding_backend": plan.forwarding_backend,
@@ -133,6 +154,18 @@ def _plan_record(plan):
             operations.append({"timestamp": operation.timestamp.isoformat(), "kind": operation.kind,
                                "link_id": operation.link_id, "configuration": configuration})
         record["operations"] = operations
+    elif isinstance(plan, HandoverPlan):
+        record.update({
+            "handover_id": plan.handover_id, "attempt": plan.attempt,
+            "ut_id": plan.ut_id, "target_sat": plan.target_sat,
+            "prepare_at": plan.prepare_at.isoformat(),
+            "adoption_deadline": plan.adoption_deadline.isoformat(),
+            "activate_at": plan.activate_at.isoformat(),
+            "grace_s": plan.grace_s, "plan_sig": plan.plan_sig,
+            "signer": plan.signer, "zone": plan.zone,
+            "probe_config": None if plan.probe_config is None else _data_record(plan.probe_config),
+            "created_at": None if plan.created_at is None else plan.created_at.isoformat(),
+        })
     else:
         record["initial_rules"] = {node: [_rule_record(rule) for rule in rules]
                                    for node, rules in plan.initial_rules.items()}
@@ -141,24 +174,44 @@ def _plan_record(plan):
     return record
 
 
+def _instruction_record(instruction):
+    record = {"opcode": instruction.opcode, "node_id": instruction.node_id,
+              "parameters": _data_record(instruction.parameters),
+              "requires": instruction.requires}
+    if instruction.source_handover:
+        record["source_handover"] = instruction.source_handover
+    return record
+
+
 def _physical_operation_record(operation):
     return {"timestamp": operation.timestamp.isoformat(), "kind": operation.kind,
             "target": _data_record(operation.target),
-            "instructions": [{"opcode": instruction.opcode, "node_id": instruction.node_id,
-                              "parameters": _data_record(instruction.parameters),
-                              "requires": instruction.requires}
+            "instructions": [_instruction_record(instruction)
                              for instruction in operation.instructions]}
 
 
 def _read_physical_operation(record):
     instructions = tuple(BackendInstruction(item["opcode"], item["node_id"],
-                                            _read_data(item["parameters"]), tuple(item["requires"]))
+                                            _read_data(item["parameters"]), tuple(item["requires"]),
+                                            item.get("source_handover") or None)
                          for item in record["instructions"])
     return PhysicalOperation(datetime.fromisoformat(record["timestamp"]), record["kind"],
                              _read_data(record["target"]), instructions)
 
 
 def _read_plan(record, kind):
+    if kind == "ut_access":
+        return UtAccessPlan(
+            ut_id=record["ut_id"], zone=record["zone"],
+            ut_lat=record["ut_lat"], ut_lon=record["ut_lon"],
+            elevation_m=record["elevation_m"],
+            service_address=record["service_address"],
+            access_prefix=record["access_prefix"],
+            ut_access_address=record["ut_access_address"],
+            satellite_access_address=record["satellite_access_address"],
+            initial_satellite=record["initial_satellite"],
+            gs_control=tuple(record["gs_control"]),
+        )
     start = datetime.fromisoformat(record["start_time"])
     end = datetime.fromisoformat(record["end_time"])
     if kind == "physical":
@@ -167,6 +220,18 @@ def _read_plan(record, kind):
         return PhysicalPlan(start, end, record["stream"], record["forwarding_backend"],
                             record["deployment_id"], _read_data(record["targets"]), *sequences,
                             backend_abi=record["backend_abi"])
+    if kind == "handover":
+        probe = record.get("probe_config")
+        created = record.get("created_at")
+        return HandoverPlan(
+            record["handover_id"], record["attempt"], record["ut_id"], record["target_sat"],
+            datetime.fromisoformat(record["prepare_at"]),
+            datetime.fromisoformat(record["adoption_deadline"]),
+            datetime.fromisoformat(record["activate_at"]),
+            record["grace_s"], record["plan_sig"],
+            signer=record.get("signer"), zone=record.get("zone"),
+            probe_config=None if probe is None else _read_data(probe),
+            created_at=None if created is None else datetime.fromisoformat(created))
     if kind == "link":
         initial = {}
         for item in record["initial_links"]:
@@ -243,7 +308,7 @@ def load_plans(path):
             if header.get("format") != _FORMAT or header.get("version") != _VERSION:
                 raise ValueError("unsupported plan file format/version")
             kind = header["plan_type"]
-            if kind not in ("link", "route", "physical", None):
+            if kind not in (*_PLAN_KINDS, None):
                 raise ValueError(f"unsupported plan type: {kind!r}")
             count = 0
             for line_number, line in enumerate(stream, start=2):
@@ -260,5 +325,9 @@ def load_plans(path):
                 count += 1
                 yield plan
             raise ValueError("incomplete plan file: missing completion record")
+        except HandoverPlanError:
+            # Keep the machine-readable reason (invalid_timeline,
+            # plan_signature_mismatch) instead of flattening it into a path error.
+            raise
         except (ValueError, TypeError, KeyError, AttributeError) as error:
             raise ValueError(f"cannot read plan file {path}, line {line_number}: {error}") from error

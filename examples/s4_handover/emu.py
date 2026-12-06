@@ -1,4 +1,5 @@
 """Build SEED artifacts and reusable Docker images; do not start containers."""
+import os
 from pathlib import Path
 
 from seedemu import Docker, Routing
@@ -7,7 +8,7 @@ from tools.deployment.build_images import build_images
 
 
 if __name__ == "__main__":
-    output = Path(__file__).parent / "output"
+    output = Path(os.environ.get("SKYSEED_OUTPUT", Path(__file__).parent / "output"))
     scene = Scene.load(output / "scene/scene.scene")
     seed = output / "seed"
     seed.mkdir(parents=True, exist_ok=True)
@@ -30,5 +31,8 @@ if __name__ == "__main__":
     emulator.render()
     emulator.compile(Docker(internetMapEnabled=False), str(seed / "deployment"))
     # Repository Tool: build reusable Docker images from SEED output.
-    build_images(seed / "deployment")
+    # ``SKYSEED_SKIP_IMAGES=1`` writes the same compose/deployment without
+    # building images, which is enough for plan generation or a CI check.
+    if os.environ.get("SKYSEED_SKIP_IMAGES") != "1":
+        build_images(seed / "deployment")
     print(f"Reusable emulator, Compose and images ready: {seed}")

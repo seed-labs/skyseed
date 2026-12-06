@@ -7,7 +7,7 @@ references to these same entities, never a second copy of shared orbit geometry.
 from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from math import isfinite
+from math import isfinite, pi, sqrt
 from typing import ClassVar
 
 
@@ -91,6 +91,10 @@ class ScenePositionSource:
             if not isinstance(self.data["epoch"], str):
                 raise ValueError("circular epoch must be an ISO 8601 string")
             _utc(datetime.fromisoformat(self.data["epoch"]))
+            if "period_s" in self.data:
+                _number(self.data["period_s"], "period_s", 0)
+                if self.data["period_s"] == 0:
+                    raise ValueError("period_s must be positive")
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -116,11 +120,18 @@ class Constellation(_SceneGroup):
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class SatelliteShell(_SceneGroup):
-    """Shared geometry and reference time for a circular-orbit shell."""
+    """Shared geometry and reference time for a circular-orbit shell.
+
+    ``period_s`` optionally decouples the orbital period from the altitude
+    (Kepler).  It is a test/demo knob for accelerated ground tracks: the shell
+    keeps its radius (and therefore its coverage and link geometry) while the
+    satellites complete an orbit in ``period_s`` seconds.
+    """
     constellation: Constellation
     altitude_m: float
     inclination_deg: float
     epoch: datetime
+    period_s: float | None = None
     kind: ClassVar[str] = "shell"
 
     def __post_init__(self):
@@ -131,11 +142,28 @@ class SatelliteShell(_SceneGroup):
         if self.altitude_m == 0:
             raise ValueError("altitude_m must be positive")
         _number(self.inclination_deg, "inclination_deg", 0, 180)
+        if self.period_s is not None:
+            _number(self.period_s, "period_s", 0)
+            if self.period_s == 0:
+                raise ValueError("period_s must be positive")
         object.__setattr__(self, "epoch", _utc(self.epoch))
 
     @property
     def parent_id(self):
         return self.constellation.group_id
+
+    @property
+    def effective_period_s(self) -> float:
+        """Orbital period a consumer should animate: the override, else Kepler.
+
+        ``period_s`` is the accelerated-run knob and is normally ``None``; a
+        viewer that only needs the ground-track period should read this instead
+        of duplicating the Kepler fallback (and guessing a default).
+        """
+        if self.period_s is not None:
+            return self.period_s
+        semi_major = 6378137.0 + self.altitude_m
+        return 2 * pi * sqrt(semi_major ** 3 / 3.986004418e14)
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -203,16 +231,24 @@ class Satellite(_SceneNode):
         return self.orbit.group_id if self.orbit is not None else None
 
     @property
+    def orbit_id(self):
+        """Identity of the owning orbit; viewers group satellites by it."""
+        return self.group_id
+
+    @property
     def position(self):
         """A detached input value; changing it cannot modify shared geometry."""
         if self.orbit is None:
             return ScenePositionSource(self.position_source.kind, self.position_source.data)
         shell = self.orbit.shell
-        return ScenePositionSource("circular-orbit/v1", {
+        data = {
             "altitude_m": shell.altitude_m, "inclination_deg": shell.inclination_deg,
             "raan_deg": self.orbit.raan_deg, "mean_anomaly_deg": self.mean_anomaly_deg,
             "epoch": shell.epoch.isoformat(),
-        })
+        }
+        if shell.period_s is not None:
+            data["period_s"] = shell.period_s
+        return ScenePositionSource("circular-orbit/v1", data)
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
