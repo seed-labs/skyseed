@@ -1,0 +1,23 @@
+{
+  "run": "run-20261206-163049",
+  "simulated_seconds": 600,
+  "planned_handovers": 86,
+  "attachment_events": 90,
+  "distinct_satellites": 43,
+  "ut_address": "192.0.2.10",
+  "ut_attached": true,
+  "server_peer_count": 38,
+  "server_peer_prefix": "10.150.13.254",
+  "server_sees_terminal_pool": false,
+  "tcp_probe_1": {
+    "accepted": 5340,
+    "duration_s": 620.012,
+    "kind": "summary",
+    "max_consecutive_timeouts": 1,
+    "monotonic": 6208.677327712,
+    "reconnects": 7,
+    "sequence": 5725,
+    "timeouts": 7
+  },
+  "runner_drained_completed": 8488.25525846
+}

@@ -1,0 +1,6 @@
+{"cancelled_list": "in-memory", "event": "started", "sat": "s5-orbit-003-satellite-0004"}
+2026-12-06T07:16:51.284+00:00 sat-s5-orbit-003-satellite-0004 ut - relay_uplink to=10.150.0.3:9100 type=REGISTER
+2026-12-06T07:16:51.285+00:00 sat-s5-orbit-003-satellite-0004 ut - relay_downlink to=10.200.0.3:9101 type=OFFER
+2026-12-06T07:16:51.293+00:00 sat-s5-orbit-003-satellite-0004 ut - relay_no_route reason=no_access_address type=CONFIRM
+2026-12-06T07:16:51.293+00:00 sat-s5-orbit-003-satellite-0004 ut - relay_uplink to=10.150.0.3:9100 type=CONFIRM
+2026-12-06T07:16:51.293+00:00 sat-s5-orbit-003-satellite-0004 ut - relay_downlink to=10.200.0.3:9101 type=READY

@@ -1,0 +1,3 @@
+2026-12-06T07:16:51.284+00:00 gs ut - address_assigned first=10 last=250 pool=192.0.2.0/24 service_address=192.0.2.10
+2026-12-06T07:16:51.284+00:00 gs ut - registered serving=s5-orbit-003-satellite-0004 session=s-ut-1796541411284
+2026-12-06T07:16:51.293+00:00 gs ut - ready session=s-ut-1796541411284

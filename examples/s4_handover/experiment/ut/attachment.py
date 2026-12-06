@@ -33,11 +33,19 @@ class EdgeSocket(RouteSocket):
 
 class TerminalAttachment:
     """Parent owns the UT container and one observer/attachment process."""
-    def __init__(self, scene, deployment, plans, output, *, ground_stations=None, repetition=None):
+    def __init__(self, scene, deployment, plans, output, *, ground_stations=None, repetition=None,
+                 agent_config=None, initial_node=None, ut_pool_prefix=None,
+                 extra_ground_ips=(), address_timeout=120.0, runtime_bundle=None):
         self.scene, self.deployment, self.plans = scene, deployment, plans
         self.output = Path(output).resolve()
         self.grounds = ground_stations
         self.repetition = repetition
+        self.agent_config = None if agent_config is None else Path(agent_config)
+        self.runtime_bundle = None if runtime_bundle is None else Path(runtime_bundle)
+        self.initial_node = initial_node
+        self.ut_pool_prefix = ut_pool_prefix
+        self.extra_ground_ips = tuple(extra_ground_ips)
+        self.address_timeout = float(address_timeout)
         self.name = "skyseed-ut-" + uuid.uuid4().hex[:10]
         self.process = None
         self.container = None
@@ -48,6 +56,7 @@ class TerminalAttachment:
         zone = experiment["zone"]
         grounds = tuple(self.grounds) if self.grounds is not None else (experiment["ground_station"],)
         ground = grounds[0]
+        terminal_prefix = self.ut_pool_prefix or experiment.get("ut_pool")
         targets, changes = {}, {}
         serving_nodes = set()
         first_route = True
@@ -65,7 +74,12 @@ class TerminalAttachment:
                     value = instruction.parameters
                     key = operation.timestamp.isoformat() + "|" + operation.target
                     changed = None
-                    if value["destination"] == ("endpoint", zone):
+                    terminal = value["destination"] == ("endpoint", zone)
+                    if terminal_prefix:
+                        # The leased address is not known at planning time, so
+                        # the plan classifies the whole terminal pool by prefix.
+                        terminal = terminal or value["destination"] == ("prefix", terminal_prefix)
+                    if terminal:
                         if value["match"][0] == "label":
                             changed = value["kind"] != "withdraw" and value["action"] == "pop_deliver"
                             if value["action"] == "pop_deliver":
@@ -78,6 +92,9 @@ class TerminalAttachment:
         changes = {key: value for key, value in changes.items() if key.split("|", 1)[1] in serving_nodes}
         if not serving_nodes:
             print(f"UT zone {zone}: no serving satellite in saved plans; UT will remain unattached.", flush=True)
+        initial_node = self.initial_node
+        if initial_node is None and serving_nodes:
+            initial_node = sorted(serving_nodes)[0]
         # Deployed GS can be absent from plans when they have no satellite links.
         containers = {}
         for container in self.deployment.containers().values():
@@ -90,23 +107,34 @@ class TerminalAttachment:
                 "docker", "run", "-d", "--init", "--name", self.name,
                 "--label", "skyseed.example=s4-handover", "--network", "none", "--cap-add", "NET_ADMIN",
                 "--label", "org.seedsecuritylabs.seedemu.meta.nodename=ut",
-                "--label", "org.seedsecuritylabs.seedemu.meta.displayname=UT · Hangzhou",
+                "--label", "org.seedsecuritylabs.seedemu.meta.displayname=UT · S5",
                 "--label", "org.seedsecuritylabs.seedemu.meta.role=Host",
                 "--label", "org.seedsecuritylabs.seedemu.meta.asn=150",
                 "--sysctl", "net.ipv4.conf.all.rp_filter=0", "--entrypoint", "sleep", image, "infinity"],
                 check=True, capture_output=True, text=True).stdout.strip()
             ut = json.loads(subprocess.run(["docker", "inspect", self.container], check=True,
                                           capture_output=True, text=True).stdout)[0]
+            pid = ut["State"]["Pid"]
             relevant = {key.split("|", 1)[1] for key in changes} | set(grounds)
+            if initial_node is not None:
+                relevant.add(initial_node)
+            ground_ips = {node: targets[node]["identity_address"].split("/")[0]
+                          for node in grounds if node in targets}
+            for index, address in enumerate(self.extra_ground_ips):
+                ground_ips["extra-{}".format(index)] = address
             config = {"zone": zone,
-                      "ut_address": experiment["ut_address"],
-                      "ut_pid": ut["State"]["Pid"], "changes": changes, "ut_container": self.name,
-                      "ground_ips": {node: targets[node]["identity_address"].split("/")[0]
-                                     for node in grounds if node in targets},
+                      "ut_address": None,
+                      "ut_pool_prefix": terminal_prefix,
+                      "initial_node": initial_node,
+                      "ut_pid": pid, "changes": changes, "ut_container": self.name,
+                      "ground_ips": ground_ips,
                       "containers": {node: containers[node]["Name"].lstrip("/") for node in relevant},
                       "period_seconds": None if self.repetition is None else self.repetition.seconds,
                       "start_time": None if self.repetition is None else self.repetition.start.isoformat(),
-                      "nodes": {node: containers[node]["State"]["Pid"] for node in serving_nodes},
+                      "nodes": {node: containers[node]["State"]["Pid"]
+                                for node in (serving_nodes | ({initial_node} if initial_node else set()))},
+                      "address_file": "/proc/{}/root/run/ut/address.json".format(pid),
+                      "address_timeout": self.address_timeout,
                       "output": str(self.output)}
             path = self.output / "terminal.json"
             path.write_text(json.dumps(config, indent=2) + "\n")
@@ -119,6 +147,10 @@ class TerminalAttachment:
                        str(Path(__file__).resolve()), str(path)]
             self.process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                             stderr=self.diagnostics, text=True, start_new_session=True)
+            # The helper creates the initial access veth and then waits for the
+            # lease.  The agent can only start once that veth exists.
+            if self.agent_config is not None:
+                self._start_agent()
             if self.process.stdout.readline().strip() != "ready":
                 raise RuntimeError(f"terminal preparation failed: {self.output / 'terminal-helper.log'}")
         except BaseException as error:
@@ -128,6 +160,21 @@ class TerminalAttachment:
                 error.add_note(f"terminal cleanup also failed: {cleanup}")
             raise
         return self
+
+    def _start_agent(self) -> None:
+        if self.runtime_bundle is not None:
+            subprocess.run(["docker", "exec", self.name, "mkdir", "-p",
+                            "/opt/skyseed-ut/agents"], check=True)
+            subprocess.run(["docker", "cp", str(self.runtime_bundle),
+                            f"{self.name}:/tmp/skyseed-ut.tgz"], check=True)
+            subprocess.run(["docker", "exec", self.name, "tar", "-xzf",
+                            "/tmp/skyseed-ut.tgz", "-C", "/opt/skyseed-ut"], check=True)
+        subprocess.run(["docker", "exec", self.name, "mkdir", "-p", "/etc/ut"], check=True)
+        subprocess.run(["docker", "cp", str(self.agent_config), f"{self.name}:/etc/ut/agent.json"],
+                       check=True)
+        command = ("PYTHONPATH=/opt/skyseed-ut python3 /opt/skyseed-ut/agents/ut_client.py "
+                   "--config /etc/ut/agent.json > /var/log/ut-agent.log 2>&1")
+        subprocess.run(["docker", "exec", "-d", self.name, "sh", "-c", command], check=True)
 
     def close(self, *, cancel=False):
         if self.process is not None:
@@ -166,6 +213,8 @@ class Attachment:
         self.original = os.open("/proc/self/ns/net", os.O_RDONLY)
         self.nodes = {}
         self.current = None
+        self.ut_address = config.get("ut_address")
+        self.star_index = self.ut_index = None
         self.stopped = False
         self.log = (self.output / "attachment.jsonl").open("x")
         signal.signal(signal.SIGTERM, self.stop)
@@ -184,23 +233,75 @@ class Attachment:
         self.log.flush()
 
     def prepare(self):
-        terminal = self.config["ut_address"]
+        terminal = self.config.get("ut_address")
+        self.ut_address = terminal
         for identity, node in self.nodes.items():
             channel = node["socket"]
             if identity == "ut":
                 channel.create_dummy("ssutidentity")
                 index = channel.link_index("ssutidentity")
                 node["identity"] = index
-                channel.address(index, terminal + "/32")
                 channel.set_link(index, up=True)
-                for address in self.config["ground_ips"].values():
-                    channel.route(address + "/32", protocol=252)
-            else:
+                if terminal:
+                    channel.address(index, terminal + "/32")
+                    for address in self.config["ground_ips"].values():
+                        channel.route(address + "/32", protocol=252)
+            elif terminal:
                 # Before attachment (or after detach), do not fall through to
                 # an unrelated default route for the terminal's address.
                 channel.route(terminal + "/32", protocol=252)
         (self.output / "attachment-state.json").write_text(json.dumps({"node": None}) + "\n")
         self.record("prepared", zone=self.config["zone"], ut_address=terminal)
+        # The initial access veth must exist before the UT agent starts: the
+        # first REGISTER has no business address and cannot use a label path.
+        initial = self.config.get("initial_node")
+        if initial is not None:
+            self.attach(initial, activated=True)
+
+    def _await_address(self):
+        path = self.config.get("address_file")
+        if not path:
+            raise RuntimeError("dynamic UT address requested without an address_file")
+        deadline = time.monotonic() + float(self.config.get("address_timeout", 45.0))
+        last = None
+        while time.monotonic() < deadline:
+            try:
+                payload = json.loads(Path(path).read_text())
+                address = str(IPv4Address(payload["address"]))
+            except (OSError, ValueError, KeyError) as error:
+                last = error
+                time.sleep(0.2)
+                continue
+            self.ut_address = address
+            self.record("address_leased", ut_address=address, source="ut_client")
+            return
+        raise RuntimeError(f"UT did not publish an address in time ({path}): {last}")
+
+    def _configure_address(self):
+        address = self.ut_address
+        if not address or self.current is None:
+            return
+        ut = self.nodes["ut"]
+        try:
+            ut["socket"].address(ut["identity"], address + "/32", delete=True, exclusive=True)
+        except OSError:
+            pass
+        ut["socket"].address(ut["identity"], address + "/32", exclusive=True)
+        self._address_routes(self.current)
+
+    def _address_routes(self, node):
+        address = self.ut_address
+        if not address:
+            return
+        ut, satellite = self.nodes["ut"], self.nodes[node]
+        ut["socket"].route("0.0.0.0/0", index=self.ut_index, gateway="169.254.254.1",
+                           source=address, protocol=252)
+        satellite["socket"].route(address + "/32", index=self.star_index,
+                                  gateway="169.254.254.2", protocol=252)
+        for target in self.config["ground_ips"].values():
+            satellite["socket"].ingress(target)
+            ut["socket"].route(target + "/32", index=self.ut_index,
+                               gateway="169.254.254.1", source=address, protocol=252)
 
     def attach(self, node, *, activated):
         if node == self.current:
@@ -212,14 +313,16 @@ class Attachment:
             for address in self.config["ground_ips"].values():
                 old.ingress(address, delete=True)
             old.delete_link(old.link_index("ssut"))
-            old.route(self.config["ut_address"] + "/32", protocol=252)
-            for address in self.config["ground_ips"].values():
-                ut["socket"].route(address + "/32", protocol=252)
+            if self.ut_address:
+                old.route(self.ut_address + "/32", protocol=252)
+                for address in self.config["ground_ips"].values():
+                    ut["socket"].route(address + "/32", protocol=252)
             self.current = None
         if node is not None:
             channel = self.nodes[node]["socket"]
             channel.create_veth("ssut", "ssut", ut["namespace"])
             star_index, ut_index = channel.link_index("ssut"), ut["socket"].link_index("ssut")
+            self.star_index, self.ut_index = star_index, ut_index
             for owner, index, address, mac, peer, peer_mac in (
                 (channel, star_index, "169.254.254.1/30", "02:53:00:00:01:01", "169.254.254.2", "02:53:00:00:01:02"),
                 (ut["socket"], ut_index, "169.254.254.2/30", "02:53:00:00:01:02", "169.254.254.1", "02:53:00:00:01:01"),
@@ -228,12 +331,12 @@ class Attachment:
                 owner.local_ingress_ipv4(index)
                 owner.address(index, address)
                 owner.neighbour(index, peer, peer_mac)
-            channel.route(self.config["ut_address"] + "/32", index=star_index, gateway="169.254.254.2", protocol=252)
-            for address in self.config["ground_ips"].values():
-                channel.ingress(address)
-                ut["socket"].route(address + "/32", index=ut_index,
-                                   gateway="169.254.254.1", source=self.config["ut_address"], protocol=252)
+            # Keep a control path during registration, before the lease exists.
+            ut["socket"].route("0.0.0.0/0", index=ut_index, gateway="169.254.254.1",
+                               protocol=252)
             self.current = node
+            if self.ut_address:
+                self._address_routes(node)
         self.record("attachment", previous=previous, node=node, route_activated=activated)
         state_file = self.output / "attachment-state.tmp"
         state_file.write_text(json.dumps({"node": node}))
@@ -277,12 +380,28 @@ class Attachment:
         return next(iter(sorted(active)), None)
 
     def follow(self):
+        # The UT agent is already running and retrying REGISTER; the Runner
+        # establishes the bootstrap feeder when the clock starts.  Wait for the
+        # lease here, before moving any terminal route.
+        if not self.ut_address:
+            self._await_address()
+            self._configure_address()
         active = set()
         self.record("watching")
         with (self.output / "execution.jsonl").open() as stream:
             while not self.stopped:
                 position = stream.tell()
-                line = stream.readline()
+                try:
+                    line = stream.readline()
+                except OSError:
+                    # Some bind mounts report ENODATA while the writer is
+                    # between append and flush; this is not a failed run.
+                    time.sleep(.02)
+                    try:
+                        stream.seek(position)
+                    except OSError:
+                        pass
+                    continue
                 if not line.endswith("\n"):
                     # The writer may still be appending this receipt.
                     stream.seek(position)
@@ -320,7 +439,8 @@ class Attachment:
                         errors.append(error)
                 else:
                     remove(channel.delete_link, edge)
-            addresses = self.config["ground_ips"].values() if identity == "ut" else (self.config["ut_address"],)
+            addresses = self.config["ground_ips"].values() if identity == "ut" else (
+                (self.ut_address,) if self.ut_address else ())
             for address in addresses:
                 remove(channel.route, address + "/32", protocol=252, delete=True)
             if "identity" in node:

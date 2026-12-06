@@ -1,0 +1,5 @@
+2026-12-06T07:16:51.283+00:00 ut ut - register_sent attempt=1 serving=s5-orbit-003-satellite-0004 state=WAIT_OFFER
+IP assigned by GS: 192.0.2.10
+2026-12-06T07:16:51.285+00:00 ut ut - ip_assigned by=gs service_address=192.0.2.10 session=s-ut-1796541411284 state=WAIT_OFFER
+2026-12-06T07:16:51.293+00:00 ut ut - confirm_sent service_address=192.0.2.10 session=s-ut-1796541411284 state=WAIT_READY
+2026-12-06T07:16:51.294+00:00 ut ut - attached lease_expiry=1796541471.2936141 serving=s5-orbit-003-satellite-0004 session=s-ut-1796541411284 state=ATTACHED

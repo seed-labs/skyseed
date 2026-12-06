@@ -10,6 +10,8 @@ from skyseed.pc.link import PeriodicLinkPlanModel
 from tools.observation.plan_views import save_context
 from experiment.ut.routing import TerminalRoutingModel
 from experiment.ut.bootstrap import bootstrap
+from experiment.ut.node_configs import full_configs, minimal_configs, save_configs
+from experiment.ut.links import AnchoredLinkSelection
 from experiment.perturbation import RegionalGroundOutage
 from experiment.configuration import save_configuration
 
@@ -28,6 +30,20 @@ NAT_BACKEND = os.environ.get("SKYSEED_NAT_BACKEND", "legacy")
 if __name__ == "__main__":
     started = perf_counter()
     output = Path(os.environ.get("SKYSEED_OUTPUT", Path(__file__).parent / "output"))
+    if os.environ.get("SKYSEED_MINIMAL") == "1":
+        # Milestone A has no label path to plan: the topology is static and all
+        # three agents only need their runtime configuration.
+        print("[1/2] Loading three-node scene...", flush=True)
+        scene = Scene.load(output / "scene/scene.scene")
+        generated = minimal_configs(scene)
+        manifest = save_configs(output, generated)
+        experiment = scene.data["experiment"]
+        satellite = generated["manifest"]["satellite"]
+        print("      UT -> satellite {} -> anchor GS {}".format(
+            satellite, generated["manifest"]["anchor_gs"]), flush=True)
+        print("      zone {}; configs: {}".format(experiment["zone"], manifest), flush=True)
+        print(f"Finished in {perf_counter() - started:.1f}s.", flush=True)
+        raise SystemExit(0)
     print("[1/5] Loading scene and preparing models...", flush=True)
     scene = Scene.load(output / "scene/scene.scene")
     pc = PlanningControl(scene)
@@ -58,6 +74,11 @@ if __name__ == "__main__":
         decision["anchor_elevation_deg"], decision["feeder_distance_m"] / 1000), flush=True)
     print("      visible satellites above the terminal: {}".format(
         decision["visible_satellites"]), flush=True)
+    # The reference selection ranks all GS links by elevation and caps each GS
+    # at four.  The bootstrap feeder is chosen for the terminal, so it can lose
+    # that ranking; force just this pair so registration has a path at t=0.
+    link.set_selection_hook(AnchoredLinkSelection, model_options={
+        "forced": ((decision["satellite"], decision["anchor_gs"]),)})
     (output / "bootstrap.json").write_text(json.dumps(
         {"ut_access_plan": scene.data["experiment"]["ut_access_plan"],
          "bootstrap": decision}, indent=2) + "\n")
@@ -115,6 +136,14 @@ if __name__ == "__main__":
         position_times=[start + timedelta(seconds=value) for value in range(0, duration + 6, 5)],
     )
     save_configuration(output, pc, duration, route_evaluations)
+    if os.environ.get("SKYSEED_AGENTS", "1") == "1":
+        # 205 documents: one per satellite, one per GS, and the terminal.  They
+        # are derived from the compiled plan, never from plan labels.
+        print("[+] Writing per-node agent configuration...", flush=True)
+        generated = full_configs(scene, output)
+        manifest = save_configs(output, generated)
+        print("      {} configs -> {}".format(
+            len(generated["configs"]), manifest), flush=True)
     print(
         f"Finished in {perf_counter() - started:.1f}s. "
         f"Plans saved: {output / 'plans'}; run view.py to inspect them.",

@@ -393,7 +393,10 @@ class Runner:
         for operation, instructions in state["link_remaining"]:
             if self._stop_requested:
                 return
-            if not all(node in self._nodes for node in operation.target):
+            # Link operations target an endpoint pair; the plan's initial
+            # NAT/state operations target one node and are strings.
+            targets = (operation.target,) if isinstance(operation.target, str) else operation.target
+            if not all(node in self._nodes for node in targets):
                 waiting.append((operation, instructions))
                 continue
             response = self._channel.request("apply", instructions=instructions)

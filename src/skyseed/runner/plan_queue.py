@@ -93,7 +93,9 @@ class PlanQueue:
             self.seen.add(plan.stream)
         # Restoration context and new work can interleave within the first batch.
         for operation in sorted(operations, key=lambda item: item.timestamp):
-            target = tuple(operation.target) if plan.stream == "link" else operation.target
+            # Endpoint-pair link operations use a tuple; the initial NAT/state
+            # operation names one node and uses a string.
+            target = operation.target if isinstance(operation.target, str) else tuple(operation.target)
             owner = plan.stream, target
             previous = self.latest_by_owner.get(owner)
             if previous is not None and operation.timestamp < previous:

@@ -1,0 +1,289 @@
+"""Generate runtime agent configurations from a saved Scene and its plan facts.
+
+Plan generation owns the topology facts (addresses, labels, the anchor).  This
+module only turns those facts into the JSON documents the three agents read;
+nothing here is baked into an image.
+"""
+from __future__ import annotations
+
+import json
+import secrets
+from pathlib import Path
+
+from skyseed import load_plans
+from skyseed.ut.configs import AGENT_CONTROL_PORT, GS_CONTROL_PORT, UT_CONTROL_PORT
+
+# Addresses used by the milestone-A topology in emu.py.  Docker reserves the
+# first address of a bridge for its gateway, so nodes use .2/.3.
+MINIMAL_SATELLITE_BACKBONE = "10.150.0.2"
+MINIMAL_GS_BACKBONE = "10.150.0.3"
+MINIMAL_SATELLITE_ACCESS = "10.200.0.2"
+MINIMAL_UT_ACCESS = "10.200.0.3"
+MINIMAL_ACCESS_PREFIX = "10.200.0.0/24"
+
+
+def _write_json(path: Path, value) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(value, indent=2, sort_keys=True) + "\n")
+
+
+def minimal_configs(scene):
+    """Three agent configs for the UT, its bootstrap satellite and anchor GS."""
+    experiment = scene.data["experiment"]
+    satellites = scene.get_satellites()
+    grounds = scene.get_ground_stations()
+    if len(satellites) != 1 or len(grounds) != 1:
+        raise ValueError("minimal configs need exactly one satellite and one ground station")
+    satellite = satellites[0].node_id
+    ground = grounds[0].node_id
+    key = secrets.token_hex(32)
+    label = 100
+
+    ut = {
+        "role": "ut",
+        "ut_id": "ut",
+        "zone": experiment["zone"],
+        "key": key,
+        "control_address": None,
+        "leased_address": True,
+        "control_port": UT_CONTROL_PORT,
+        "default_satellite": satellite,
+        "service_iface": "svc",
+        "gs_control": [MINIMAL_GS_BACKBONE, GS_CONTROL_PORT],
+        "retry_interval": 1.0,
+        "prepare_timeout": 2.0,
+        "links": {
+            satellite: {
+                "iface": "access",
+                "address": MINIMAL_UT_ACCESS,
+                "gateway": MINIMAL_SATELLITE_ACCESS,
+                "control": [MINIMAL_SATELLITE_ACCESS, AGENT_CONTROL_PORT],
+            }
+        },
+    }
+    sat = {
+        "role": "satellite",
+        "sat_id": satellite,
+        "key": key,
+        "control_address": MINIMAL_SATELLITE_BACKBONE,
+        "control_port": AGENT_CONTROL_PORT,
+        "label": label,
+        "uplink_label": label + 1,
+        "gs_control": [MINIMAL_GS_BACKBONE, GS_CONTROL_PORT],
+        "ut_control_port": UT_CONTROL_PORT,
+        "grace_seconds": 1.0,
+        "cancelled_ttl": 120,
+        "probe_timeout": 0.3,
+        "access": {"access": MINIMAL_ACCESS_PREFIX},
+        "addresses": {"access": MINIMAL_SATELLITE_ACCESS},
+        "gs_by_ut": {"ut": [MINIMAL_GS_BACKBONE, GS_CONTROL_PORT]},
+    }
+    gs = {
+        "role": "gs",
+        "gs_id": ground,
+        "key": key,
+        "control_address": MINIMAL_GS_BACKBONE,
+        "control_port": GS_CONTROL_PORT,
+        "grace_seconds": 1.0,
+        "decision_margin": 0.2,
+        "handover_lead": 3.0,
+        "lease_seconds": 60,
+        "backbone_iface": "backbone",
+        "stable_ground_link": True,
+        "anchor": {"gs_id": ground, "ground_address": MINIMAL_GS_BACKBONE,
+                   "nat_source": None},
+        "initial_satellite": satellite,
+        "service_addresses": {"ut": experiment.get("ut_address", "192.0.2.2")},
+        "satellites": {
+            satellite: {
+                "backbone": MINIMAL_SATELLITE_BACKBONE,
+                "label": label,
+                "control": [MINIMAL_SATELLITE_BACKBONE, AGENT_CONTROL_PORT],
+            }
+        },
+        "address_pool": {"prefix": "192.0.2.0/24", "first": 10, "last": 250},
+    }
+    manifest = {
+        "mode": "minimal",
+        "zone": experiment["zone"],
+        "satellite": satellite,
+        "anchor_gs": ground,
+        "ut": "ut",
+        "nodes": {
+            satellite: {"role": "satellite", "kind": "satellite"},
+            ground: {"role": "gs", "kind": "ground_station"},
+        },
+    }
+    return {"key": key, "configs": {"ut": ut, satellite: sat, ground: gs},
+            "manifest": manifest}
+
+
+def _link_addresses(links):
+    """``(a, b) -> (address_a, address_b)`` for every planned static link."""
+    result = {}
+    for link in links:
+        first, second = link["endpoints"]
+        pair = (first["address"].split("/")[0], second["address"].split("/")[0])
+        result[(first["node_id"], second["node_id"])] = pair
+        result[(second["node_id"], first["node_id"])] = (pair[1], pair[0])
+    return result
+
+
+def _first_link_targets(plan_path: Path):
+    for plan in load_plans(plan_path):
+        if getattr(plan, "stream", None) == "link":
+            return plan.targets.get("links", ())
+    raise ValueError(f"no link plan in {plan_path}")
+
+
+def full_configs(scene, output: Path):
+    """One config per S5 node plus the terminal, derived from the compiled plan.
+
+    Only registration uses the control plane in the full run: the UT talks to
+    the satellite it is attached to, and that satellite relays to the anchor
+    over a direct feeder link.  Handover labels are present so the same configs
+    remain valid if a control-plane handover is attempted, but the high-frequency
+    run is driven by the compiled data plane.
+    """
+    output = Path(output)
+    build = json.loads((output / "build.json").read_text())
+    experiment = build["experiment"]
+    anchor = experiment["anchor_gs"]
+    initial = experiment["initial_satellite"]
+    prefix = experiment.get("ut_pool", "192.0.2.0/24")
+    links = _first_link_targets(output / "plans/physical/bpf.plan")
+    addresses = _link_addresses(links)
+    pair = addresses.get((anchor, initial))
+    if pair is None:
+        raise ValueError(
+            "the bootstrap satellite {} has no planned feeder to {}; "
+            "AnchoredLinkSelection must force that link before planning".format(initial, anchor))
+    anchor_control = "10.99.0.2"
+    satellite_control = "10.99.0.1"
+    bootstrap_link = next(
+        link for link in links
+        if {endpoint["node_id"] for endpoint in link["endpoints"]} == {anchor, initial})
+    satellite_endpoint = next(
+        endpoint for endpoint in bootstrap_link["endpoints"] if endpoint["node_id"] == initial)
+
+    satellites = sorted(node.node_id for node in scene.get_satellites())
+    grounds = sorted(node.node_id for node in scene.get_ground_stations())
+    labels = {satellite: 100 + index for index, satellite in enumerate(satellites)}
+    uplinks = {satellite: 1000 + index for index, satellite in enumerate(satellites)}
+    key = secrets.token_hex(32)
+
+    ut = {
+        "role": "ut",
+        "ut_id": "ut",
+        "zone": experiment["zone"],
+        "key": key,
+        "control_address": None,
+        "leased_address": True,
+        "control_port": UT_CONTROL_PORT,
+        "default_satellite": initial,
+        "service_iface": "svc",
+        "gs_control": [anchor_control, GS_CONTROL_PORT],
+        "retry_interval": 1.0,
+        "prepare_timeout": 2.0,
+        "links": {
+            initial: {
+                "iface": "ssut",
+                "address": "169.254.254.2",
+                "gateway": "169.254.254.1",
+                "control": ["169.254.254.1", AGENT_CONTROL_PORT],
+            }
+        },
+    }
+    satellite_configs = {
+        satellite: {
+            "role": "satellite",
+            "sat_id": satellite,
+            "key": key,
+            "control_address": satellite_control if satellite == initial else "0.0.0.0",
+            "control_port": AGENT_CONTROL_PORT,
+            "label": labels[satellite],
+            "uplink_label": uplinks[satellite],
+            "gs_control": [anchor_control, GS_CONTROL_PORT],
+            "ut_control_port": UT_CONTROL_PORT,
+            "grace_seconds": 1.0,
+            "cancelled_ttl": 120,
+            "probe_timeout": 0.3,
+            "access": {"ssut": "169.254.254.0/30"},
+            "addresses": {"ssut": "169.254.254.1"},
+            "gs_by_ut": {"ut": [anchor_control, GS_CONTROL_PORT]},
+        }
+        for satellite in satellites
+    }
+    ground_configs = {
+        ground: {
+            "role": "gs",
+            "gs_id": ground,
+            "key": key,
+            "control_address": anchor_control if ground == anchor else "0.0.0.0",
+            "control_port": GS_CONTROL_PORT,
+            "grace_seconds": 1.0,
+            "decision_margin": 0.2,
+            "handover_lead": 3.0,
+            "lease_seconds": 60,
+            "backbone_iface": "backbone",
+            "stable_ground_link": True,
+            "anchor": {"gs_id": anchor, "ground_address": anchor_control,
+                       "nat_source": prefix},
+            "initial_satellite": initial,
+            "service_addresses": {"ut": experiment.get("ut_address", "192.0.2.2")},
+            "satellites": {
+                satellite: {
+                    "backbone": addresses[(ground, satellite)][1]
+                    if (ground, satellite) in addresses else "0.0.0.0",
+                    "label": labels[satellite],
+                    "control": [
+                        satellite_control if (ground == anchor and satellite == initial)
+                        else (addresses[(ground, satellite)][1]
+                              if (ground, satellite) in addresses else "0.0.0.0"),
+                        AGENT_CONTROL_PORT,
+                    ],
+                }
+                for satellite in satellites
+            },
+            "address_pool": {"prefix": prefix, "first": 10, "last": 250},
+        }
+        for ground in grounds
+    }
+    manifest = {
+        "mode": "full",
+        "zone": experiment["zone"],
+        "satellite": initial,
+        "anchor_gs": anchor,
+        "anchor_control": anchor_control,
+        "satellite_control": satellite_control,
+        "satellite_interface": satellite_endpoint["interface"],
+        "satellite_link_address": satellite_endpoint["address"].split("/")[0],
+        "ut_pool": prefix,
+        "ut": "ut",
+        "nodes": {
+            **{satellite: {"role": "satellite", "kind": "satellite"}
+               for satellite in satellites},
+            **{ground: {"role": "gs", "kind": "ground_station"} for ground in grounds},
+        },
+    }
+    return {
+        "key": key,
+        "configs": {"ut": ut, **satellite_configs, **ground_configs},
+        "manifest": manifest,
+    }
+
+
+def save_configs(output: Path, generated) -> Path:
+    """Write ``agents/<node>.json`` plus a manifest consumed by run.py."""
+    output = Path(output)
+    directory = output / "agents"
+    if directory.exists():
+        for path in directory.glob("*.json"):
+            path.unlink()
+    for node_id, config in generated["configs"].items():
+        _write_json(directory / f"{node_id}.json", config)
+    manifest = dict(generated["manifest"])
+    manifest["key"] = generated["key"]
+    manifest["config_directory"] = str(directory)
+    _write_json(directory / "manifest.json", manifest)
+    return directory / "manifest.json"

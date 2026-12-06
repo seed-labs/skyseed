@@ -2,6 +2,22 @@
 
 本文件给下一个会话用：现状、已验证结论、剩余任务与坑。代码在 `feature/fixed-gs-nat`。
 
+## 本轮（2026-12-06）已完成
+
+- **里程碑 A 通过**：3 节点最小控制面（UT → 单星 → 锚点 GS），UT 日志
+  `IP assigned by GS: 192.0.2.10`，卫星日志有 `relay_uplink`，GS 有 `registered/ready`。
+  日志：`.s5out/observations/milestone-a/`。
+- **里程碑 B 跑通**：172 星 + 32 GS 全量起容器，205 份配置注入，204 个 agent 启动；
+  Runner 正常 `drained`，`attachment.jsonl` 90 次接入切换（计划 86 次）；
+  NAT 规则真实命中，服务器 38 条连接来源全是 `10.150.13.254`；
+  TCP echo 5,340 次 / 7 次 timeout / 最大连续 1（第一段 620 s 探针）。
+  见 `.s5out/observations/metrics-b.json`、`S5-里程碑AB-验收.md`。
+- 关键修复：`runner/plan_queue.py` 首批 `nat.masquerade` target 是字符串，原实现按字符迭代，
+  NAT 指令从未执行；`emu.py` 烘运行时；控制 veth 与控制面中继旁路 BPF；`sat_agent`
+  中继不再被 transport attempt cache 吞掉。
+- 已知限制：`/mnt/d` 上 Runner 表准备约比实时慢 4–5 倍（600 s 计划约 48 min 墙钟）；
+  handover 的 M1 PREPARE 路径只验证到注册/中继，86 次切换由附件状态驱动。
+
 ## 已经完成并验证的
 
 | 项 | 证据 |

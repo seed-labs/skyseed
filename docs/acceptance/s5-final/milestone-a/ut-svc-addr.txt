@@ -1,0 +1,3 @@
+3: svc: <BROADCAST,NOARP,UP,LOWER_UP> mtu 1500 qdisc noqueue state UNKNOWN group default qlen 1000
+    inet 192.0.2.10/32 scope global svc
+       valid_lft forever preferred_lft forever

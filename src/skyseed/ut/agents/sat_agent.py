@@ -363,7 +363,21 @@ def main() -> int:
     # Known M1 limitation, stated at startup so it is not a surprise later.
     log_line(json.dumps({"event": "started", "sat": config["sat_id"],
                          "cancelled_list": "in-memory"}, sort_keys=True))
-    transport.serve(timers, agent.on_message)
+    # Relay messages carry no synchronous reply: REGISTER/CONFIRM are answered
+    # later by the anchor, OFFER/READY are already the answer.  The transport's
+    # attempt cache would remember "no reply" and silently drop the retry after
+    # a failed forward (e.g. the feeder link has not come up yet).  The anchor
+    # already de-duplicates the terminal's attempts, so relay them every time.
+    relay_types = {protocol.REGISTER, protocol.CONFIRM, protocol.OFFER, protocol.READY}
+    while True:
+        received = transport.receive(timeout=timers.next_delay())
+        if received is not None:
+            message, address = received
+            if message.get("type") in relay_types:
+                agent.on_message(message)
+            else:
+                transport.handle(message, address, agent.on_message)
+        timers.run_due()
 
 
 if __name__ == "__main__":

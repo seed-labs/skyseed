@@ -1,0 +1,14 @@
+NAT rule installed by the compiled plan on the anchor GS:
+
+-A POSTROUTING -s 192.0.2.0/24 -o access13 -j MASQUERADE
+
+Server-side listener: s5-echo  10.150.13.10:9000
+Server-side established connection (ss -tn):
+
+ESTAB 0 0 10.150.13.10:9000 10.150.13.254:45140
+
+All accepted peers recorded by the server (38 total), all on the GS public side:
+
+10.150.13.254:<ephemeral>
+
+No 192.0.2.x peer was observed.

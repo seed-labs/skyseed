@@ -97,6 +97,16 @@ class UTAgent:
     def link(self, satellite: str) -> dict:
         return self.config["links"][satellite]
 
+    def control_address(self):
+        """Where registration goes: the serving satellite relays it.
+
+        Before a lease the terminal has no route into the label path, so the
+        first message must stop at the satellite (the gNB analogue).  A config
+        without a per-link control address keeps the direct GS fallback.
+        """
+        control = self.link(self.serving).get("control")
+        return tuple(control) if control else tuple(self.config["gs_control"])
+
     def _send(self, message: dict, address):
         return self.transport.send(message, address)
 
@@ -112,7 +122,7 @@ class UTAgent:
                 {"zone": self.config["zone"], "access_address": link["address"]},
                 attempt=attempt,
             ),
-            tuple(self.config["gs_control"]),
+            self.control_address(),
         )
         self.state = "WAIT_OFFER"
         self.log("register_sent", attempt=attempt, serving=self.serving)
@@ -145,7 +155,7 @@ class UTAgent:
                 {"session": self.session, "service_address": self.service_address},
                 attempt=self._attempt,
             ),
-            tuple(self.config["gs_control"]),
+            self.control_address(),
         )
         self.log("confirm_resent", attempt=self._attempt, session=self.session)
 
@@ -170,7 +180,7 @@ class UTAgent:
                 {"session": self.session, "service_address": self.service_address},
                 attempt=self._attempt,
             ),
-            tuple(self.config["gs_control"]),
+            self.control_address(),
         )
         self.log("renew_sent", attempt=self._attempt, session=self.session)
 
@@ -243,6 +253,26 @@ class UTAgent:
         self.request_handover(target, address=address, session=session,
                               injected=mode or None)
 
+    def _publish_address(self) -> None:
+        """Tell the host-side attachment which address the GS leased.
+
+        The attachment cannot know the address before OFFER and must not route
+        the terminal's business prefix before the lease exists.  A small atomic
+        file is the hand-off between the container and the host process.
+        """
+        path = self.config.get("address_file", "/run/ut/address.json")
+        try:
+            directory = os.path.dirname(path)
+            if directory:
+                os.makedirs(directory, exist_ok=True)
+            temporary = path + ".tmp"
+            with open(temporary, "w", encoding="utf-8") as handle:
+                json.dump({"address": self.service_address, "session": self.session,
+                           "ut": self.config["ut_id"]}, handle)
+            os.replace(temporary, path)
+        except OSError as error:
+            self.log("address_file_failed", path=path, error=str(error))
+
     def on_offer(self, message: dict, address) -> None:
         payload = message["payload"]
         self.session = payload["session"]
@@ -256,6 +286,7 @@ class UTAgent:
         self._run("ip link add svc type dummy 2>/dev/null || true")
         self._run("ip addr replace {}/32 dev svc".format(self.service_address))
         self._run("ip link set svc up")
+        self._publish_address()
         self._send(
             protocol.build(
                 protocol.CONFIRM, self.config["ut_id"],
