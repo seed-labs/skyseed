@@ -1,13 +1,9 @@
 #!/usr/bin/env python3
-"""Create one static data veth per satellite to the anchor.
+"""Create per-UT static data veths between serving satellites and anchors.
 
-The compiled labels carry downlink traffic from the anchor to whichever
-satellite currently serves the terminal.  Uplink traffic has no such plan: a
-terminal's packet to a ground server would need a multi-hop IP route through a
-moving ISL mesh.  A static per-satellite veth to the anchor gives every serving
-satellite a stable next hop, so the only thing that changes at a handover is
-the UT's access veth and the anchor's label -- which is exactly what the
-experiment is meant to measure.
+Each UT gets one veth on each satellite that can serve it, plus its own
+anchor-side interface.  The UT access veth still moves at every handover; this
+mesh only gives the ground-to-terminal direction a stable next hop.
 """
 import ctypes
 import json
@@ -32,34 +28,39 @@ def run(*command):
 
 
 configuration = json.load(open(sys.argv[1], encoding="utf-8"))
-anchor = configuration["anchor_pid"]
+links = configuration["links"]
 original = os.open("/proc/self/ns/net", os.O_RDONLY)
-created = []
-for index, (scene_id, pid) in enumerate(configuration["satellites"]):
-    address = "10.98.{}.2".format(index)
-    gateway = "10.98.{}.1".format(index)
-    peer = "ssd{}".format(index)
-    enter(pid)
-    # A restarted deployment may retain a namespace; remove our own stale pair.
-    subprocess.run(["ip", "link", "del", "ssd0"], capture_output=True)
-    run("ip", "link", "add", "ssd0", "type", "veth", "peer", "name", peer,
-        "netns", str(anchor))
-    run("ip", "addr", "add", address + "/30", "dev", "ssd0")
-    run("ip", "link", "set", "ssd0", "up")
-    run("ip", "route", "replace", "10.150.13.0/24", "via", gateway, "dev", "ssd0")
-    run("ip", "route", "replace", "10.150.13.0/24", "via", gateway, "dev", "ssd0",
-        "table", "21331")
-    created.append((scene_id, index))
+for link in links:
+    enter(link["sat_pid"])
+    subprocess.run(["ip", "link", "del", link["sat_iface"]], capture_output=True)
+    run("ip", "link", "add", link["sat_iface"], "type", "veth",
+        "peer", "name", link["anchor_iface"], "netns", str(link["anchor_pid"]))
+    run("ip", "addr", "replace", "{}/30".format(link["sat_address"]), "dev", link["sat_iface"])
+    run("ip", "link", "set", link["sat_iface"], "up")
+    for prefix in link["routes"]:
+        run("ip", "route", "replace", prefix, "via", link["anchor_address"],
+            "dev", link["sat_iface"])
+        run("ip", "route", "replace", prefix, "via", link["anchor_address"],
+            "dev", link["sat_iface"], "table", "21331")
 
-enter(anchor)
-for index, scene_id in enumerate(scene_id for scene_id, _ in created):
-    peer = "ssd{}".format(index)
-    address = "10.98.{}.1".format(index)
-    run("ip", "addr", "add", address + "/30", "dev", peer)
-    run("ip", "link", "set", peer, "up")
+anchor_links = {}
+for link in links:
+    anchor_links.setdefault(link["anchor_pid"], []).append(link)
+for anchor_pid, entries in anchor_links.items():
+    enter(anchor_pid)
+    for link in entries:
+        run("ip", "addr", "replace", "{}/30".format(link["anchor_address"]),
+            "dev", link["anchor_iface"])
+        run("ip", "link", "set", link["anchor_iface"], "up")
 
 os.setns(original, CLONE_NEWNET)
-mapping = {scene_id: index for index, (scene_id, _pid) in enumerate(created)}
+mapping = {}
+for link in links:
+    mapping.setdefault(link["ut"], {"pool": link["pool"], "links": {}})["links"][
+        link["scene_id"]] = {
+            "iface": link["anchor_iface"],
+            "gateway": link["sat_address"],
+        }
 with open("/out/mesh-map.json", "w", encoding="utf-8") as handle:
     json.dump(mapping, handle, indent=2)
-print(json.dumps({"created": len(created), "anchor": anchor}), flush=True)
+print(json.dumps({"links": len(links), "uts": len(mapping)}), flush=True)

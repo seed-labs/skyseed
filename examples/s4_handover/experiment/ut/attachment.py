@@ -5,7 +5,7 @@ not future geometric assignments. It is not a general UT mobility protocol.
 """
 import errno
 from datetime import datetime, timedelta
-from ipaddress import IPv4Address
+from ipaddress import IPv4Address, ip_network
 import json
 import os
 from pathlib import Path
@@ -24,9 +24,13 @@ from skyseed.runner.netlink import RouteSocket, _attr, _text, _u32
 
 class EdgeSocket(RouteSocket):
     """Add the example access interface to the existing BPF injection table."""
+    def __init__(self, interface="ssut"):
+        super().__init__()
+        self.interface = interface
+
     def ingress(self, destination, *, delete=False):
         payload = struct.pack("=BBBBBBBBI", socket.AF_INET, 32, 0, 0, 0, 0, 0, 1, 0)
-        payload += _attr(1, IPv4Address(destination).packed) + _text(3, "ssut")
+        payload += _attr(1, IPv4Address(destination).packed) + _text(3, self.interface)
         payload += _u32(6, 1) + _u32(15, 0x5353) + _attr(21, bytes([252]))
         self.request(33 if delete else 32, payload, flags=0 if delete else 0x600)
 
@@ -35,7 +39,9 @@ class TerminalAttachment:
     """Parent owns the UT container and one observer/attachment process."""
     def __init__(self, scene, deployment, plans, output, *, ground_stations=None, repetition=None,
                  agent_config=None, initial_node=None, ut_pool_prefix=None,
-                 extra_ground_ips=(), address_timeout=120.0, runtime_bundle=None):
+                 extra_ground_ips=(), address_timeout=120.0, runtime_bundle=None,
+                 zone=None, ut_id="ut", interface=None, access_base=None,
+                 execution_file=None):
         self.scene, self.deployment, self.plans = scene, deployment, plans
         self.output = Path(output).resolve()
         self.grounds = ground_stations
@@ -44,8 +50,14 @@ class TerminalAttachment:
         self.runtime_bundle = None if runtime_bundle is None else Path(runtime_bundle)
         self.initial_node = initial_node
         self.ut_pool_prefix = ut_pool_prefix
+        self.ut_id = ut_id
+        self.zone = zone
+        self.interface = interface or ("ssut" if ut_id == "ut" else "ssut" + ut_id[-1])
+        self.access_network = ip_network(access_base or "169.254.254.0/30")
         self.extra_ground_ips = tuple(extra_ground_ips)
         self.address_timeout = float(address_timeout)
+        self.execution_file = (Path(execution_file).resolve() if execution_file is not None
+                               else self.output / "execution.jsonl")
         self.name = "skyseed-ut-" + uuid.uuid4().hex[:10]
         self.process = None
         self.container = None
@@ -53,7 +65,7 @@ class TerminalAttachment:
 
     def __enter__(self):
         experiment = self.scene.data["experiment"]
-        zone = experiment["zone"]
+        zone = self.zone or experiment["zone"]
         grounds = tuple(self.grounds) if self.grounds is not None else (experiment["ground_station"],)
         ground = grounds[0]
         terminal_prefix = self.ut_pool_prefix or experiment.get("ut_pool")
@@ -106,8 +118,8 @@ class TerminalAttachment:
             self.container = subprocess.run([
                 "docker", "run", "-d", "--init", "--name", self.name,
                 "--label", "skyseed.example=s4-handover", "--network", "none", "--cap-add", "NET_ADMIN",
-                "--label", "org.seedsecuritylabs.seedemu.meta.nodename=ut",
-                "--label", "org.seedsecuritylabs.seedemu.meta.displayname=UT · S5",
+                "--label", "org.seedsecuritylabs.seedemu.meta.nodename={}".format(self.ut_id),
+                "--label", "org.seedsecuritylabs.seedemu.meta.displayname=UT · {}".format(self.ut_id),
                 "--label", "org.seedsecuritylabs.seedemu.meta.role=Host",
                 "--label", "org.seedsecuritylabs.seedemu.meta.asn=150",
                 "--sysctl", "net.ipv4.conf.all.rp_filter=0", "--entrypoint", "sleep", image, "infinity"],
@@ -123,6 +135,9 @@ class TerminalAttachment:
             for index, address in enumerate(self.extra_ground_ips):
                 ground_ips["extra-{}".format(index)] = address
             config = {"zone": zone,
+                      "ut_id": self.ut_id,
+                      "interface": self.interface,
+                      "access_base": str(self.access_network),
                       "ut_address": None,
                       "ut_pool_prefix": terminal_prefix,
                       "initial_node": initial_node,
@@ -135,6 +150,7 @@ class TerminalAttachment:
                                 for node in (serving_nodes | ({initial_node} if initial_node else set()))},
                       "address_file": "/proc/{}/root/run/ut/address.json".format(pid),
                       "address_timeout": self.address_timeout,
+                      "execution_file": str(self.execution_file),
                       "output": str(self.output)}
             path = self.output / "terminal.json"
             path.write_text(json.dumps(config, indent=2) + "\n")
@@ -210,6 +226,13 @@ class Attachment:
         self.changes = config["changes"]
         self.change_positions = {}
         self.output = Path(config["output"])
+        self.interface = config.get("interface", "ssut")
+        self.access = ip_network(config.get("access_base", "169.254.254.0/30"))
+        self.sat_address = str(self.access.network_address + 1)
+        self.link_address = str(self.access.network_address + 2)
+        suffix = int(self.access.network_address) & 0xFF
+        self.sat_mac = "02:53:00:00:{:02x}:01".format(suffix)
+        self.ut_mac = "02:53:00:00:{:02x}:02".format(suffix)
         self.original = os.open("/proc/self/ns/net", os.O_RDONLY)
         self.nodes = {}
         self.current = None
@@ -221,7 +244,7 @@ class Attachment:
         for node, pid in {**config["nodes"], "ut": config["ut_pid"]}.items():
             namespace = os.open(f"/proc/{pid}/ns/net", os.O_RDONLY)
             _setns(namespace)
-            channel = EdgeSocket()
+            channel = EdgeSocket(self.interface)
             _setns(self.original)
             self.nodes[node] = {"namespace": namespace, "socket": channel}
 
@@ -294,14 +317,14 @@ class Attachment:
         if not address:
             return
         ut, satellite = self.nodes["ut"], self.nodes[node]
-        ut["socket"].route("0.0.0.0/0", index=self.ut_index, gateway="169.254.254.1",
+        ut["socket"].route("0.0.0.0/0", index=self.ut_index, gateway=self.sat_address,
                            source=address, protocol=252)
         satellite["socket"].route(address + "/32", index=self.star_index,
-                                  gateway="169.254.254.2", protocol=252)
+                                  gateway=self.link_address, protocol=252)
         for target in self.config["ground_ips"].values():
             satellite["socket"].ingress(target)
             ut["socket"].route(target + "/32", index=self.ut_index,
-                               gateway="169.254.254.1", source=address, protocol=252)
+                               gateway=self.sat_address, source=address, protocol=252)
 
     def attach(self, node, *, activated):
         if node == self.current:
@@ -312,7 +335,7 @@ class Attachment:
             old = self.nodes[previous]["socket"]
             for address in self.config["ground_ips"].values():
                 old.ingress(address, delete=True)
-            old.delete_link(old.link_index("ssut"))
+            old.delete_link(old.link_index(self.interface))
             if self.ut_address:
                 old.route(self.ut_address + "/32", protocol=252)
                 for address in self.config["ground_ips"].values():
@@ -320,19 +343,21 @@ class Attachment:
             self.current = None
         if node is not None:
             channel = self.nodes[node]["socket"]
-            channel.create_veth("ssut", "ssut", ut["namespace"])
-            star_index, ut_index = channel.link_index("ssut"), ut["socket"].link_index("ssut")
+            channel.create_veth(self.interface, self.interface, ut["namespace"])
+            star_index, ut_index = channel.link_index(self.interface), ut["socket"].link_index(self.interface)
             self.star_index, self.ut_index = star_index, ut_index
             for owner, index, address, mac, peer, peer_mac in (
-                (channel, star_index, "169.254.254.1/30", "02:53:00:00:01:01", "169.254.254.2", "02:53:00:00:01:02"),
-                (ut["socket"], ut_index, "169.254.254.2/30", "02:53:00:00:01:02", "169.254.254.1", "02:53:00:00:01:01"),
+                (channel, star_index, "{}/{}".format(self.sat_address, self.access.prefixlen),
+                 self.sat_mac, self.link_address, self.ut_mac),
+                (ut["socket"], ut_index, "{}/{}".format(self.link_address, self.access.prefixlen),
+                 self.ut_mac, self.sat_address, self.sat_mac),
             ):
                 owner.set_link(index, mac=mac, up=True)
                 owner.local_ingress_ipv4(index)
                 owner.address(index, address)
                 owner.neighbour(index, peer, peer_mac)
             # Keep a control path during registration, before the lease exists.
-            ut["socket"].route("0.0.0.0/0", index=ut_index, gateway="169.254.254.1",
+            ut["socket"].route("0.0.0.0/0", index=ut_index, gateway=self.sat_address,
                                protocol=252)
             self.current = node
             if self.ut_address:
@@ -388,25 +413,27 @@ class Attachment:
             self._configure_address()
         active = set()
         self.record("watching")
-        with (self.output / "execution.jsonl").open() as stream:
+        path = Path(self.config.get("execution_file",
+                                    self.output / "execution.jsonl"))
+        # Binary and unbuffered: TextIO's tell() includes read-ahead, which on
+        # the /mnt/d bind mount can point past the writer's current EOF and park
+        # the attachment for tens of seconds.  Manual byte positions stay exact.
+        with path.open("rb") as stream:
+            position = 0
             while not self.stopped:
-                position = stream.tell()
                 try:
+                    stream.seek(position)
                     line = stream.readline()
                 except OSError:
                     # Some bind mounts report ENODATA while the writer is
                     # between append and flush; this is not a failed run.
                     time.sleep(.02)
-                    try:
-                        stream.seek(position)
-                    except OSError:
-                        pass
                     continue
-                if not line.endswith("\n"):
+                if not line.endswith(b"\n"):
                     # The writer may still be appending this receipt.
-                    stream.seek(position)
                     time.sleep(.01)
                     continue
+                position += len(line)
                 event = json.loads(line)
                 if event["kind"] == "route":
                     chosen = self.adopted_service(event, active)
@@ -433,7 +460,7 @@ class Attachment:
                 for address in self.config["ground_ips"].values():
                     remove(channel.ingress, address, delete=True)
                 try:
-                    edge = channel.link_index("ssut")
+                    edge = channel.link_index(self.interface)
                 except OSError as error:
                     if error.errno != errno.ENODEV:
                         errors.append(error)

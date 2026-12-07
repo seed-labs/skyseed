@@ -18,6 +18,17 @@
 - 已知限制：`/mnt/d` 上 Runner 表准备约比实时慢 4–5 倍（600 s 计划约 48 min 墙钟）；
   handover 的 M1 PREPARE 路径只验证到注册/中继，86 次切换由附件状态驱动。
 
+## 配置驱动多 UT（2026-12-07）
+
+- 新增 `examples/s4_handover/experiment.yaml`：`constellation`、`num_uts`、`locations`、
+  `period_s`、`ut_pool`、`duration` 一个文件控制。
+- `scene.py` 读 YAML 生成每 UT 的 `/24` 池；`bootstrap.py` 循环选星并强制不同锚点；
+  NYC 在 S5 epoch 有覆盖间隙，规划器自动搜索共同覆盖时刻（3 UT 实测 +4140 s）。
+- `run_multi.py`：3 个 echo server、3 条控制 veth、67 条数据 mesh、3 个 attachment。
+- 3 UT 实测：IP `192.0.2.10/192.0.3.10/192.0.4.10`；切换 23/22/22；
+  TCP echo 12,206/10,793/11,475，最大连续 timeout 1；服务器来源只有各 GS access 地址。
+- 验收：`S5-3UT-配置驱动-验收.md`，数据 `.s5out-multi/observations/metrics-multi.json`。
+
 ## 已经完成并验证的
 
 | 项 | 证据 |

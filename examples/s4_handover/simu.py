@@ -60,28 +60,51 @@ if __name__ == "__main__":
         "ground_stations_per_zone": ANCHORS_PER_ZONE, "observer": route_evaluations.append})
     link.set_perturbation_hook(RegionalGroundOutage)
 
-    duration = int(os.environ.get("SKYSEED_DURATION", "600"))
-    start = scene.get_shells()[0].epoch
+    duration = int(os.environ.get("SKYSEED_DURATION",
+                                 str(scene.data["experiment"].get("duration", 600))))
+    base_start = scene.get_shells()[0].epoch
+    period = float(scene.data["experiment"].get("period_s") or 1200.0)
 
-    # Real attach before any route is planned: the terminal picks its highest
-    # satellite, that satellite picks a reachable GS, and the pair is locked for
-    # the rest of the run.  Every later consumer reads this one decision.
-    print("[2/6] Bootstrapping the anchor (best satellite -> reachable GS)...", flush=True)
-    access = bootstrap(scene, physical, start)
-    decision = scene.data["experiment"]["bootstrap"]
-    print("      satellite {} at {:.1f} deg -> anchor {} at {:.1f} deg ({:.0f} km feeder)".format(
-        decision["satellite"], decision["satellite_elevation_deg"], decision["anchor_gs"],
-        decision["anchor_elevation_deg"], decision["feeder_distance_m"] / 1000), flush=True)
-    print("      visible satellites above the terminal: {}".format(
-        decision["visible_satellites"]), flush=True)
+    # Real attach before any route is planned: every terminal picks its highest
+    # satellite, that satellite picks a reachable distinct GS, and the pair is
+    # locked for the run.  A configured site can be in a coverage gap at the
+    # shell epoch, so search one orbit for a common start where all sites work.
+    print("[2/6] Bootstrapping anchors for {} UT(s)...".format(
+        len(scene.data["experiment"].get("uts", ())) or 1), flush=True)
+    access = None
+    start = base_start
+    last_error = None
+    search_seconds = int(os.environ.get("SKYSEED_COVERAGE_SEARCH_S", "21600"))
+    for offset in range(0, search_seconds + 1, 60):
+        candidate = base_start + timedelta(seconds=offset)
+        try:
+            access = bootstrap(scene, physical, candidate)
+        except ValueError as error:
+            last_error = error
+            continue
+        start = candidate
+        if offset:
+            print("      common coverage start: +{} s".format(offset), flush=True)
+        break
+    if access is None:
+        raise SystemExit("no common bootstrap time for the configured UTs: {}".format(last_error))
+    experiment = scene.data["experiment"]
+    uts = experiment["uts"]
+    for ut, decision in zip(uts, experiment["bootstraps"]):
+        print("      {}: {} at {:.1f} deg -> {} at {:.1f} deg ({:.0f} km feeder)".format(
+            ut["ut_id"], decision["satellite"], decision["satellite_elevation_deg"],
+            decision["anchor_gs"], decision["anchor_elevation_deg"],
+            decision["feeder_distance_m"] / 1000), flush=True)
     # The reference selection ranks all GS links by elevation and caps each GS
-    # at four.  The bootstrap feeder is chosen for the terminal, so it can lose
-    # that ranking; force just this pair so registration has a path at t=0.
+    # at four.  Bootstrap feeders are chosen for the terminals, so force each
+    # pair so registration has a path at t=0.
     link.set_selection_hook(AnchoredLinkSelection, model_options={
-        "forced": ((decision["satellite"], decision["anchor_gs"]),)})
+        "forced": tuple((ut["initial_satellite"], ut["anchor_gs"]) for ut in uts)})
     (output / "bootstrap.json").write_text(json.dumps(
-        {"ut_access_plan": scene.data["experiment"]["ut_access_plan"],
-         "bootstrap": decision}, indent=2) + "\n")
+        {"uts": [{"ut_id": ut["ut_id"], "bootstrap": ut["bootstrap"],
+                  "ut_access_plan": ut["access_plan"]} for ut in uts],
+         "ut_access_plan": experiment["ut_access_plan"],
+         "bootstrap": experiment["bootstrap"]}, indent=2) + "\n")
 
     end = start + timedelta(seconds=duration)
     cursor = start
@@ -108,22 +131,27 @@ if __name__ == "__main__":
     save_plans(logical / "delivery_route.plan", network.delivery_plans)
 
     print("[4/5] Compiling and saving BPF plans...", flush=True)
-    # The anchor is fixed once here and the NAT point is derived from it, so the
-    # translation follows the plan's own notion of where the zone is anchored.
-    associations = dict(network.routing_model.ground_station_associations(scene))
-    zone = scene.data["experiment"]["zone"]
-    anchor = associations[zone][0]
-    nat = ()
-    if NAT_PREFIX:
-        egress = NAT_EGRESS or "access{}".format(
-            [station.node_id for station in scene.get_ground_stations()].index(anchor))
-        nat = ({"node": anchor, "source": NAT_PREFIX, "egress": egress, "backend": NAT_BACKEND},)
+    # One translation point per UT anchor; the UT's /24 is the source pool.
+    stations = [station.node_id for station in scene.get_ground_stations()]
+    nat = []
+    for ut in uts:
+        anchor = ut["anchor_gs"]
+        source = ut["pool"]
+        if NAT_PREFIX and len(uts) == 1:
+            source = NAT_PREFIX
+        egress = NAT_EGRESS or "access{}".format(stations.index(anchor))
+        nat.append({"node": anchor, "source": source, "egress": egress,
+                    "backend": NAT_BACKEND})
+    nat = tuple(nat)
     compiler = PlanCompiler(output / "seed/deployment", forwarding_backend="bpf",
                             nat_translations=nat)
     compiled = compiler.compile_plans(link_plans=link.execution_plans, route_plans=network.delivery_plans)
     save_plans(output / "plans/physical/bpf.plan", compiled)
     (output / "plans/physical/nat.json").write_text(json.dumps(
-        {"zone": zone, "anchor": anchor, "translations": list(nat)}, indent=2) + "\n")
+        {"uts": [{"ut_id": ut["ut_id"], "anchor": ut["anchor_gs"],
+                  "pool": ut["pool"]} for ut in uts],
+         "zone": experiment["zone"], "anchor": experiment["anchor_gs"],
+         "translations": list(nat)}, indent=2) + "\n")
 
     # Optional display data. Reopening views later never calls the models.
     print("[5/5] Saving observation data and experiment settings...", flush=True)

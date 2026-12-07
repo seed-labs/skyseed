@@ -1,0 +1,14 @@
+# One file controls the whole configurable experiment.
+# constellation: S1 | S2 | S3 | S4 | S5 | [S1, S5] ...
+constellation: S5
+num_uts: 3
+locations:
+  - [26.2, -4.2]
+  - [40.0, -74.0]
+  - [35.6, 139.7]
+# Accelerated shell period: 1200 s means a natural reselection roughly every
+# 30 s for the S5 shell (43 satellites / 1200 s).
+period_s: 1200
+# One /24 per UT is carved from this /22.
+ut_pool: 192.0.2.0/22
+duration: 600
