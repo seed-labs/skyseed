@@ -6,6 +6,7 @@
 |---|---|---|
 | [starlink/shells.yaml](starlink/shells.yaml) | 五组简洁的圆轨道 shell 参数 | [S4 场景构造](../examples/s4_handover/scene.py) |
 | [starlink/ground_stations.yaml](starlink/ground_stations.yaml) | 355 个分别记录位置的 GS | 示例先选择站点，再构造节点 |
+| [scale-sites-2026-11-30.json](starlink/gateway-capacity/scale-sites-2026-11-30.json) | 33 个国家或地区的 205 个 GS，逐站保留来源与状态 | Gen1 双壳示例 |
 | [global_zones.yaml](global_zones.yaml) | 732 个分区的显式参考布局 | 可用作自定义输入；`Scene.create_default_zones()` 直接生成同样的分区 |
 
 ## S1–S5 参数

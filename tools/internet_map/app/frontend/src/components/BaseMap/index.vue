@@ -105,14 +105,18 @@ const replayState = reactive({
 })
 
 const imgSrc = new URL('@/assets/img/worldMap.png', import.meta.url).href
+const filterPending = ref(false)
 const onSubmitFilter = async () => {
-  if (!mapUi.value) return
-  await mapUi.value?.onSubmitFilter(inputFilter.value)
-  ElMessage({
-    message: 'Submitted',
-    type: 'success',
-    duration: 1000
-  })
+  if (!mapUi.value || filterPending.value) return
+  filterPending.value = true
+  try {
+    await mapUi.value.onSubmitFilter(inputFilter.value)
+    ElMessage.success(inputFilter.value ? '抓包已就绪 / Capture ready' : '抓包已停止 / Capture stopped')
+  } catch (error) {
+    ElMessage.error(error?.result || String(error))
+  } finally {
+    filterPending.value = false
+  }
 }
 const onSubmitSearch = () => {
   if (!mapUi.value) return
@@ -380,7 +384,7 @@ defineExpose({mapUi})
             @click="filterClick"
         >
           <template #prepend>
-            <el-button type="primary" class="submit" @click="onSubmitFilter">Submit</el-button>
+            <el-button type="primary" class="submit" :loading="filterPending" @click.stop="onSubmitFilter">{{ filterPending ? '准备抓包…' : 'Submit' }}</el-button>
           </template>
         </el-input>
       </el-tab-pane>
@@ -639,6 +643,28 @@ defineExpose({mapUi})
 }
 </style>
 <style>
+.skyseed-run-actions:not([hidden]) {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  margin-top: 8px;
+}
+.skyseed-run-actions .el-button {
+  margin: 0;
+  padding-inline: 16px;
+  border-radius: 6px;
+  font-weight: 600;
+  --el-button-border-color: #8797a9;
+  --el-button-text-color: #30465c;
+}
+.skyseed-run-actions .el-button[hidden] { display: none; }
+.skyseed-run-actions .el-button--primary {
+  --el-button-bg-color: #2465a6;
+  --el-button-border-color: #2465a6;
+  --el-button-text-color: #fff;
+}
+.skyseed-run-actions .el-button:focus-visible { outline: 2px solid #215887; outline-offset: 2px; }
 .skyseed-details .el-dialog__body { max-height: 68vh; overflow: auto; }
 .skyseed-details .el-descriptions__table { table-layout: fixed; width: 100%; }
 .skyseed-details .el-descriptions__cell { overflow-wrap: anywhere; }

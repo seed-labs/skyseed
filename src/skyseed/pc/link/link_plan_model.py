@@ -84,6 +84,9 @@ class PeriodicLinkPlanModel:
             heappop(self._ready)
         return None
 
+    def _candidates_at(self, timestamp):
+        return self.layer.candidates_at(timestamp)
+
     def generate_plan(self, scene, start_time, end_time):
         previous = self.layer.previous_base_plan
         initial = {} if previous is None else previous.end_links
@@ -101,7 +104,7 @@ class PeriodicLinkPlanModel:
                 break
             evaluated = timestamp == self._next_evaluation
             if evaluated:
-                candidates = self.layer.candidates_at(timestamp)
+                candidates = self._candidates_at(timestamp)
                 configurations = self.layer.evaluate_connections(timestamp, candidates)
                 selected = {link.id: link for link in configurations}
                 old_selection = self.layer.selected_links
@@ -116,7 +119,9 @@ class PeriodicLinkPlanModel:
                     if identity not in old_selection:
                         satellite_pair = all(scene.get_node(node).kind == "satellite" for node in identity)
                         duration = self.isl_setup_duration if satellite_pair else self.ground_setup_duration
-                        completion = timestamp + duration
+                        # The first visible topology is restored by Runner before its clock starts.
+                        # Later selections still acquire their links at the normal setup delay.
+                        completion = timestamp if previous is None and timestamp == start_time else timestamp + duration
                         self._pending[identity] = completion
                         heappush(self._ready, (completion, identity))
                     elif identity in active:

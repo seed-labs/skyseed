@@ -168,3 +168,51 @@ def test_disconnected_topology_change_reuses_relevant_reverse_search(epoch, netw
     second = network.generate_plans(first.end_time, epoch + timedelta(seconds=8))[0]
     assert first.end_rules == second.end_rules
     assert work > 0 and len(visited) == work
+
+
+def test_equal_hop_ties_resolve_in_forwarding_order_from_each_end(epoch, network_factory):
+    # Outbound picks a-x before b-c; inbound picks c-b before x-a.
+    from skyseed.scene import ScenePositionSource
+    pairs = [("g", "a"), ("a", "x"), ("x", "d"), ("g", "b"), ("b", "c"), ("c", "d")]
+    network = network_factory(lambda _: pairs + [(b, a) for a, b in pairs])
+    network.scene.create_satellite("x", position=ScenePositionSource("test/static", {}))
+    class Services:
+        def assign_service(self, scene, snapshot):
+            return {"z": "d"}
+    network.set_service_assignment_model(Services)
+    network.set_routing_hook(GroundStationZoneRoutingModel)
+    network.generate_plans(epoch, epoch + timedelta(seconds=1))
+    rules = network.base_plans[0].state_at(epoch)
+    assert trace(rules, "g", RouteDestination("endpoint", "z")) == ("g", "a", "x", "d")
+    assert trace(rules, "d", RouteDestination("node", "g")) == ("d", "c", "b", "g")
+
+
+@pytest.mark.parametrize("one_way", [("a", "g"), ("b", "a")])
+def test_shared_search_survives_unrelated_directed_links_and_rechecks_changed_edges(
+        epoch, network_factory, monkeypatch, one_way):
+    import skyseed.pc.network.routing_model as routing_module
+    from unittest.mock import Mock
+
+    def edges(seconds):
+        pairs = [("g", "a"), ("a", "g"), ("a", "b"), ("b", "a"), ("c", "d")]
+        if seconds == 5:
+            pairs.remove(one_way)
+        return pairs
+
+    class Services:
+        def assign_service(self, scene, snapshot):
+            return {"z": "b"}
+
+    network = network_factory(edges)
+    network.set_service_assignment_model(Services)
+    observed = []
+    network.set_routing_hook(GroundStationZoneRoutingModel, model_options={"observer": observed.append})
+    queues = Mock(wraps=routing_module.deque)
+    monkeypatch.setattr(routing_module, "deque", queues)
+    network.generate_plans(epoch, epoch + timedelta(seconds=5))
+    assert queues.call_count == 1
+    network.generate_plans(epoch + timedelta(seconds=5), epoch + timedelta(seconds=15))
+    to_ground = ("b", RouteDestination("node", "g"))
+    assert [row.paths[to_ground] for row in observed] == [("b", "a", "g"), None, ("b", "a", "g")]
+    to_zone = ("g", RouteDestination("endpoint", "z"))
+    assert all(row.paths[to_zone] == ("g", "a", "b") for row in observed)

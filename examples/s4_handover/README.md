@@ -115,3 +115,7 @@ output/
 
 [Experiment notes](experiment/README.md) explain configuration, packet paths,
 perturbation and manual observation.
+
+## Demonstration window
+
+The 25° ground elevation mask leaves the Hangzhou Zone without service in the original ten minutes. The demo now starts at 2015-01-01 00:44:30 UTC with the same UT, GS and orbital epoch. Its plan includes six handovers. For a different shell or moving UT, check your generated `output/build.json` and `output/observations/handover-times.md`. The example outage is relative to the first plan. [Change history](../../CHANGELOG.md).

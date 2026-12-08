@@ -109,7 +109,7 @@ reports = physical.candidates(snapshot, ["Beijing"])
 |---|---|
 | `CircularOrbitPositionModel` (default) | Shared Scene orbits or `circular-orbit/v1` → ECEF position and velocity |
 | `SGP4PositionModel` | `sgp4-tle/v1` → SGP4 TEME propagation → ECEF position and velocity |
-| `GeometricCandidateModel` (default) | WGS84 visibility; ISL range ≤ 6000 km; ground elevation ≥ 5°; optional ground range cap; delay = distance / c |
+| `GeometricCandidateModel` (default) | WGS84 visibility; ISL range ≤ 6000 km; ground elevation ≥ 25°; optional ground range cap; delay = distance / c |
 
 Circular-orbit and SGP4 are both built-in position implementations with the same
 result contract. A new layer selects the circular model; for TLE inputs, select

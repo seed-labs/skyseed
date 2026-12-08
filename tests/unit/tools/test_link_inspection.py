@@ -32,11 +32,10 @@ def test_inspector_consumes_plans_and_optional_trace_without_regeneration(tmp_pa
     model.generate_plan = unexpected
     data = inspect_plans(inspection, layer.physical, layer.base_plans, layer.execution_plans,
                            evaluations=evaluations)
-    frame = next(frame for frame in data['frames'] if frame['timestamp'] == (start + timedelta(seconds=7.5)).isoformat())
+    frame = next(frame for frame in data['frames'] if frame['timestamp'] == start.isoformat())
     assert frame['base'] and frame['execution'] == []
-    assert frame['evaluation_timestamp'] == (start + timedelta(seconds=5)).isoformat()
+    assert frame['evaluation_timestamp'] == start.isoformat()
     assert frame['pending'] == []
-    assert data['frames'][0]['pending']
     assert len(data['events']['base']) > 0 and data['events']['execution'] == []
     path = write_inspection(data, tmp_path)
     assert path.exists() and (tmp_path / 'link.json').exists()

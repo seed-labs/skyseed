@@ -1,4 +1,6 @@
 """Launch the live viewer for one running deployment and its Runner journal."""
+from collections import defaultdict
+from dataclasses import replace
 from datetime import timedelta
 import json
 from pathlib import Path
@@ -12,7 +14,7 @@ from skyseed.pc.network import GroundStationZoneRoutingModel
 
 from .layout import display_nodes
 
-IMAGE = "skyseed-internet-map"
+IMAGE = "skyseed-internet-map:stream-v1"
 
 
 def build_image():
@@ -20,7 +22,7 @@ def build_image():
     subprocess.run(["docker", "build", "-t", IMAGE, str(app)], check=True)
 
 
-def ensure_image():
+def ensure_image(*, resident_controls=False, distributed=False):
     if subprocess.run(["docker", "image", "inspect", IMAGE], capture_output=True).returncode:
         build_image()
 
@@ -85,9 +87,23 @@ def _schedule(plans, nodes, zones):
     return start, links, updates, {k: v for k, v in routes.items() if v["changes"]}, prefixes
 
 
+def window_schedule(plans, zones, boundary, mode):
+    """Index a manual successor before its first receipt. Reuse the original cycle interior."""
+    duration = (max(p.end_time for p in plans) - boundary).total_seconds()
+    if mode == "start":
+        plans = [replace(p, targets={"nodes": (), "links": (), "destinations": ()},
+                         operations=tuple(op for op in p.operations if op.timestamp == boundary))
+                 for p in plans if p.start_time == boundary]
+    start, links, updates, routes, _ = _schedule(plans, defaultdict(dict), zones)
+    return dict(mode=mode, duration=duration, start=start.isoformat(), links=links if mode == "submit" else {},
+                updates=updates, routes=routes)
+
+
 def configuration(scene, deployment, plans, zones, extra, period, positions):
     """Index the finite schedule (include the wraparound once for a repeating run)."""
     nodes, layout = display_nodes(scene)
+    planned_nodes = defaultdict(dict)
+    start, links, updates, routes, prefixes = _schedule(plans, planned_nodes, zones)
     inventory = deployment.containers()
     for item in inventory.values():
         identity = item["Config"]["Labels"].get("org.seedsecuritylabs.seedemu.meta.skyseed.scene_id")
@@ -106,7 +122,8 @@ def configuration(scene, deployment, plans, zones, extra, period, positions):
         nodes.update(external)
     else:
         layout["headings"] = [h for h in layout["headings"] if h["name"] != "UT"]
-    start, links, updates, routes, prefixes = _schedule(plans, nodes, zones)
+    for identity, addresses in planned_nodes.items():
+        nodes[identity].update(addresses)
     for node in nodes.values():
         node.setdefault("identity_address", "")
     endpoints = {e.endpoint_id: {"location": f"{e.data['latitude_deg']:.4f}°, {e.data['longitude_deg']:.4f}°",
@@ -118,22 +135,35 @@ def configuration(scene, deployment, plans, zones, extra, period, positions):
 
 class InternetMap:
     def __init__(self, scene, deployment, plans, output, *, store=None, period=None, zones=None,
-                 extra=None, positions=None, port=8080):
+                 extra=None, positions=None, port=8080, clock_per_cycle=False, resident_controls=False):
         self.args = scene, deployment, plans, zones, extra, period, positions
         self.output, self.store, self.port = Path(output).resolve(), store, port
         self.positions = positions
+        self.clock_per_cycle = clock_per_cycle
+        self.resident_controls = resident_controls
         self.container = None
 
     def __enter__(self):
-        config = configuration(*self.args)
+        return self.start(configuration(*self.args))
+
+    def start(self, config, sockets=()):
+        """Start from a prepared inventory; each distributed node identifies its Docker engine."""
+        config["clock_per_cycle"] = self.clock_per_cycle
+        config["resident_controls"] = self.resident_controls
         config["run"] = uuid4().hex
         if self.store:
             config["store"] = {"endpoint": self.store.endpoint, "prefix": self.store.prefix + "runner/events/"}
+        if sockets:
+            config["docker_hosts"] = [f"/run/engines/{i}.sock" for i in range(len(sockets))]
         (self.output / "map-config.json").write_text(json.dumps(config, separators=(",", ":")))
         command = ["docker", "create", "--init", "--network", "host", "--label", "skyseed.internet-map",
                    "-e", f"SKYSEED_PORT={self.port}", "--mount",
-                   "type=bind,source=/var/run/docker.sock,target=/var/run/docker.sock", "--mount",
                    f"type=bind,source={self.output},target=/run/skyseed,readonly"]
+        engines = zip(sockets, config["docker_hosts"]) if sockets else [("/var/run/docker.sock", "/var/run/docker.sock")]
+        for source, target in engines:
+            command.extend(["--mount", f"type=bind,source={source},target={target}"])
+        if self.resident_controls:
+            command += ["--mount", f"type=bind,source={self.output / 'inbox'},target=/run/skyseed-inbox"]
         if self.positions:
             command += ["--mount", f"type=bind,source={Path(self.positions).resolve()},target=/positions.json,readonly"]
         self.container = subprocess.check_output([*command, IMAGE], text=True).strip()
@@ -158,6 +188,9 @@ class InternetMap:
                         raise RuntimeError(f"Another service is using map port {self.port}")
                     return
             except HTTPError as error:
+                if error.code == 503 and error.headers.get("X-SkySEED-Run") == run:
+                    time.sleep(.1)
+                    continue
                 raise RuntimeError(f"Map port {self.port} returned HTTP {error.code}") from error
             except (URLError, ConnectionError, TimeoutError):
                 running = subprocess.check_output(

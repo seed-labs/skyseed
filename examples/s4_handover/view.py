@@ -1,15 +1,18 @@
 """Render saved build artifacts independently of planning or network execution."""
 from pathlib import Path
+import sys
 import webbrowser
+
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from tools.observation.plan_views import (
     load_context, write_scene, write_physical, write_link, write_network, write_compiler,
 )
-from experiment.observation.index import write_index
+from examples.s4_handover.experiment.observation.index import write_index
 
 
-if __name__ == "__main__":
-    output = Path(__file__).parent / "output"
+def main(output: Path):
     scene = output / "scene/scene.scene"
     logical = output / "plans/logical"
     context_file = output / "observations/plans.json"
@@ -33,3 +36,7 @@ if __name__ == "__main__":
     write_index(output)
     print(f"Views ready: {output / 'index.html'}", flush=True)
     webbrowser.open((output / "index.html").resolve().as_uri())
+
+
+if __name__ == "__main__":
+    main(Path(__file__).parent / "output")

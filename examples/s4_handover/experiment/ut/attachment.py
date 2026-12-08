@@ -17,6 +17,7 @@ import sys
 import time
 import uuid
 
+import skyseed
 from skyseed import load_plans
 from skyseed.runner.instruction_executor import _setns
 from skyseed.runner.netlink import RouteSocket, _attr, _text, _u32
@@ -33,6 +34,7 @@ class EdgeSocket(RouteSocket):
 
 class TerminalAttachment:
     """Parent owns the UT container and one observer/attachment process."""
+    helper_script = Path(__file__).resolve()
     def __init__(self, scene, deployment, plans, output, *, ground_stations=None, repetition=None):
         self.scene, self.deployment, self.plans = scene, deployment, plans
         self.output = Path(output).resolve()
@@ -51,7 +53,9 @@ class TerminalAttachment:
         targets, changes = {}, {}
         serving_nodes = set()
         first_route = True
-        plans = load_plans(self.plans) if self.repetition is None else self.repetition.iterate(cycles=2)
+        plans = self.repetition.iterate(cycles=2) if self.repetition else self.plans
+        if isinstance(plans, (str, Path)):
+            plans = load_plans(plans)
         for plan in plans:
             targets.update((node["node_id"], node) for node in plan.targets["nodes"])
             if plan.stream != "route":
@@ -90,6 +94,9 @@ class TerminalAttachment:
                 "docker", "run", "-d", "--init", "--name", self.name,
                 "--label", "skyseed.example=s4-handover", "--network", "none", "--cap-add", "NET_ADMIN",
                 "--label", "org.seedsecuritylabs.seedemu.meta.nodename=ut",
+                "--label", "org.seedsecuritylabs.seedemu.meta.skyseed.scene_id=ut",
+                "--label", "org.seedsecuritylabs.seedemu.meta.skyseed.scene_kind=ut",
+                "--label", "org.seedsecuritylabs.seedemu.meta.skyseed.display_name=UT",
                 "--label", "org.seedsecuritylabs.seedemu.meta.displayname=UT · Hangzhou",
                 "--label", "org.seedsecuritylabs.seedemu.meta.role=Host",
                 "--label", "org.seedsecuritylabs.seedemu.meta.asn=150",
@@ -115,8 +122,9 @@ class TerminalAttachment:
                        "--name", self.name + "-helper", "--label", "skyseed.example=s4-handover",
                        "--mount", "type=bind,source=/,target=/host,readonly",
                        "--mount", f"type=bind,source={self.output},target=/host{self.output}",
+                       "--env", f"PYTHONPATH={Path(skyseed.__file__).resolve().parent.parent}",
                        "--entrypoint", "/usr/sbin/chroot", image, "/host", sys.executable,
-                       str(Path(__file__).resolve()), str(path)]
+                       str(self.helper_script), str(path)]
             self.process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                             stderr=self.diagnostics, text=True, start_new_session=True)
             if self.process.stdout.readline().strip() != "ready":

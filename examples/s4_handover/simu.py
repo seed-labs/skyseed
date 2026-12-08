@@ -1,19 +1,22 @@
 """Precompute the S4 plans and save optional drawing observations."""
 from datetime import timedelta
 from pathlib import Path
+import sys
 from time import perf_counter
+
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from skyseed import Scene, PlanningControl, PlanCompiler, save_plans
 from skyseed.pc.link import PeriodicLinkPlanModel
 from tools.observation.plan_views import save_context
-from experiment.ut.routing import TerminalRoutingModel
-from experiment.perturbation import RegionalGroundOutage
-from experiment.configuration import save_configuration
+from examples.s4_handover.experiment.ut.routing import TerminalRoutingModel
+from examples.s4_handover.experiment.perturbation import RegionalGroundOutage
+from examples.s4_handover.experiment.configuration import save_configuration
 
 
-if __name__ == "__main__":
+def main(output: Path):
     started = perf_counter()
-    output = Path(__file__).parent / "output"
     print("[1/5] Loading scene and preparing models...", flush=True)
     scene = Scene.load(output / "scene/scene.scene")
     pc = PlanningControl(scene)
@@ -31,7 +34,8 @@ if __name__ == "__main__":
     link.set_perturbation_hook(RegionalGroundOutage)
 
     duration = 600
-    start = scene.get_shells()[0].epoch
+    # At 25 degrees the epoch window misses Hangzhou. This pass covers the full ten minutes.
+    start = scene.get_shells()[0].epoch + timedelta(minutes=44, seconds=30)
     end = start + timedelta(seconds=duration)
     cursor = start
     print(f"[2/5] Planning {duration} simulation seconds...", flush=True)
@@ -77,3 +81,7 @@ if __name__ == "__main__":
         f"Plans saved: {output / 'plans'}; run view.py to inspect them.",
         flush=True,
     )
+
+
+if __name__ == "__main__":
+    main(Path(__file__).parent / "output")

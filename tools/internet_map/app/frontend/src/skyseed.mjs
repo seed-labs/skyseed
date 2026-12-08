@@ -1,8 +1,9 @@
 // Runner event display; SEED owns the graph, panels, log and terminals.
+import {openLive} from './live.mjs';
 import {capture} from './capture.mjs';
 
 export async function start(ui, source, config) {
-    let state = null, selected = null, fitted = false, stopped = false, timer;
+    let state = null, selected = null, fitted = false, stopped = false;
     let edgeStyles = new Map(), byContainer = new Map(), relatedZones = new Map(), orbitLabels = [];
     const flashes = new Map(), watched = new Map();
     const storageKey = 'skyseed.watchedZones';
@@ -17,7 +18,48 @@ export async function start(ui, source, config) {
     allLinks.type = 'checkbox';
     const label = document.createElement('label');
     label.append(allLinks, ' 显示全部连接 / Show all links');
-    controls.append(status, label);
+    const resourcesPanel = document.createElement('div');
+    resourcesPanel.style.cssText = 'display:none;position:fixed;right:12px;bottom:12px;padding:7px 12px;' +
+        'background:rgba(255,255,255,.94);border:1px solid #dce4e8;border-radius:4px;line-height:1.5;' +
+        'white-space:pre-line;pointer-events:none;font:12px/1.5 system-ui,sans-serif;color:#334455';
+    const manual = document.createElement('div');
+    manual.className = 'skyseed-run-actions';
+    manual.setAttribute('role', 'group');
+    manual.setAttribute('aria-label', '实验控制');
+    manual.hidden = true;
+    const receipt = document.createElement('span');
+    receipt.setAttribute('role', 'status');
+    let commandPhase = null, detailsDirty = false, lastResourceSample;
+    const commandButtons = new Map();
+    for (const [action, title, hint] of [
+        ['start', '开始', '从已就绪的第一拍开始计时'],
+        ['repeat', '重跑一轮', '恢复计划首拍，再运行一个完整周期'],
+        ['restart', '回到初始状态', '仅保留同轨前后链路，停在骨干态等待'],
+    ]) {
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.className = action === 'restart' ? 'el-button' : 'el-button el-button--primary';
+        button.textContent = title;
+        button.title = hint;
+        button.addEventListener('click', async () => {
+            button.disabled = true;
+            try {
+                const response = await fetch('/api/v1/skyseed/control/' + action, {
+                    method: 'POST', headers: {'X-SkySEED-Run': state.run},
+                });
+                if (!response.ok) throw new Error('HTTP ' + response.status);
+                commandPhase = [state.phase, state.cycle];
+                receipt.textContent = title + '已排队';
+            } catch (error) {
+                receipt.textContent = title + '失败 · ' + error.message;
+                button.disabled = false;
+            }
+        });
+        commandButtons.set(action, button);
+        manual.append(button);
+    }
+    manual.append(receipt);
+    controls.append(status, label, manual, resourcesPanel);
     document.querySelector('.tabs-panel').appendChild(controls);
 
     function pair(data, label, value) {
@@ -155,6 +197,23 @@ export async function start(ui, source, config) {
         ui._edges.update([...edgeStyles.values()].map(edgeStyle));
     }
 
+    function select(id) {
+        if (selected === id) return;
+        const touched = new Set();
+        for (const selection of [selected, id]) {
+            if (edgeStyles.has(selection)) touched.add(selection);
+            for (const end of byContainer.get(selection)?.interfaces || []) touched.add(end.edge);
+        }
+        selected = id;
+        if (allLinks.checked) return;
+        const updates = [];
+        for (const key of touched) {
+            const edge = edgeStyles.get(key);
+            if (edge && !edge.access && !edge.zone) updates.push(edgeStyle(edge));
+        }
+        if (updates.length) ui._edges.update(updates);
+    }
+
     function remember() {
         localStorage.setItem(storageKey, JSON.stringify([...watched]));
     }
@@ -165,10 +224,14 @@ export async function start(ui, source, config) {
             const used = new Set(watched.values());
             while (used.has(slot)) slot++;
             watched.set(id, slot);
+            ui._nodes.update(zoneVertex(id, slot));
+            const edges = [], removed = [];
+            updateWatched(id, edges, removed);
+            if (edges.length) ui._edges.update(edges);
             remember();
         }
-        selected = zoneId(id);
-        render();
+        select(zoneId(id));
+        showStatus();
         ui._graph.selectNodes([selected]);
         config.details.value = details();
         config.detailsDialogVisible.value = true;
@@ -182,30 +245,40 @@ export async function start(ui, source, config) {
         if (!target) return;
         event.preventDefault();
         if (target.hasAttribute('data-skyseed-unwatch')) {
-            watched.delete(target.getAttribute('data-skyseed-unwatch'));
+            const id = target.getAttribute('data-skyseed-unwatch');
+            select(null);
+            watched.delete(id);
+            const edges = watchedEdges.get(id) || [];
+            for (const key of edges) edgeStyles.delete(key);
+            if (edges.length) ui._edges.remove(edges);
+            watchedEdges.delete(id);
+            ui._nodes.remove([zoneId(id)]);
             remember();
-            selected = null;
             config.detailsDialogVisible.value = false;
-            render();
+            showStatus();
         } else if (target.hasAttribute('data-skyseed-copy')) {
             navigator.clipboard.writeText(target.getAttribute('data-skyseed-copy')).catch(error => { status.innerText = error.message; });
         }
     };
     document.addEventListener('change', onChange);
     document.addEventListener('click', onAction);
-    allLinks.addEventListener('change', refreshEdges);
+    allLinks.addEventListener('change', () => {
+        const updates = [];
+        for (const edge of edgeStyles.values()) {
+            if (edge.zone || edge.access || flashes.has(edge.id)) continue;
+            const hidden = edgeStyle(edge).hidden;
+            if (ui._edges.get(edge.id)?.hidden !== hidden) updates.push({id: edge.id, hidden});
+        }
+        if (updates.length) ui._edges.update(updates);
+    });
 
     async function inspectNode(node) {
-        const response = await fetch('/api/v1/skyseed/node/' + encodeURIComponent(node.identity));
-        const reply = await response.json();
-        if (!reply.ok) throw new Error(reply.result);
-        return reply.result;
+        return live.request('node.get', {node_id: node.identity});
     }
 
     ui._updateInfoPlateWith = async id => {
-        selected = id;
+        select(id);
         ui._curretNode = ui._nodes.get(id);
-        refreshEdges();
         nodeDetails = null;
         const node = byContainer.get(id);
         if (node) {
@@ -217,22 +290,39 @@ export async function start(ui, source, config) {
         return details();
     };
 
-    const stopCapture = capture(ui, source, {
-        getNode: id => byContainer.get(id), getState: () => state,
-        lookupIndexes: async node => (await inspectNode(node)).interfaces,
+    const pulses = new Set(), expired = new Set();
+    let flashBatch;
+    function scheduleFlashes() {
+        if (flashBatch !== undefined) return;
+        flashBatch = setTimeout(() => {
+            flashBatch = undefined;
+            const changed = new Set(expired);
+            expired.clear();
+            for (const id of pulses) {
+                if (!edgeStyles.has(id)) continue;
+                if (flashes.has(id)) clearTimeout(flashes.get(id));
+                else changed.add(id);
+                flashes.set(id, setTimeout(() => {
+                    flashes.delete(id);
+                    expired.add(id);
+                    scheduleFlashes();
+                }, 2500));
+            }
+            pulses.clear();
+            const updates = [...changed].map(id => edgeStyles.get(id)).filter(Boolean).map(edgeStyle);
+            if (updates.length) ui._edges.update(updates);
+        }, 24);
+    }
+
+    const recorder = capture(ui, source, {
+        getNode: id => state?.nodes[id], getState: () => state,
         flash: id => {
-            if (stopped) return;
-            if (!edgeStyles.has(id)) return;
-            clearTimeout(flashes.get(id));
-            flashes.set(id, setTimeout(() => {
-                flashes.delete(id);
-                const edge = edgeStyles.get(id);
-                if (edge) ui._edges.update(edgeStyle(edge));
-            }, 2500));
-            ui._edges.update(edgeStyle(edgeStyles.get(id)));
+            if (stopped || !edgeStyles.has(id)) return;
+            pulses.add(id);
+            scheduleFlashes();
         },
     });
-
+    source.skyseedStream = true;
     await ui.start();
     ui._macMapping = {};
     ui._graph.setOptions({physics: false, edges: {smooth: false},
@@ -240,14 +330,27 @@ export async function start(ui, source, config) {
     ui.allLoadingInstance?.close();
     ui._graph.on('beforeDrawing', context => {
         context.save();
-        context.font = '24px sans-serif';
+        const zoom = ui._graph.getScale();
+        context.font = Math.max(24, 9 / zoom) + 'px sans-serif';
         context.fillStyle = '#31445a';
         context.textAlign = 'center';
-        for (const orbit of orbitLabels) context.fillText(orbit.name, orbit.x, orbit.y);
+        if (zoom >= .12) for (const orbit of orbitLabels) context.fillText(orbit.name, orbit.x, orbit.y);
         context.font = '30px sans-serif';
         context.fillStyle = '#75429b';
         if (state) {
-            for (const heading of state.layout.headings) context.fillText(heading.name, heading.x, heading.y);
+            for (const heading of state.layout.headings) {
+                if (heading.bounds) {
+                    context.strokeStyle = heading.tier === 'region' ? '#b8d5cb' : '#c8d8eb';
+                    context.lineWidth = .8 / zoom;
+                    context.strokeRect(...heading.bounds);
+                }
+                const labelSize = heading.tier === 'region' ? 10 : heading.tier === 'shell' ? 12 : 15;
+                context.font = '500 ' + Math.max(heading.size || 30, labelSize / zoom) + 'px sans-serif';
+                context.fillStyle = heading.tier === 'region' ? '#285e51' : '#425b78';
+                if (heading.bounds) context.fillText(heading.name, heading.x, heading.y, heading.bounds[2] * .94);
+                else context.fillText(heading.name, heading.x, heading.y);
+            }
+            context.font = '30px sans-serif';
             const zone = state.layout.zones;
             if (watched.size) context.fillText('关注的 Zone / Watched Zones', zone.x + 200, zone.y - 100);
         }
@@ -262,8 +365,7 @@ export async function start(ui, source, config) {
     });
     ui._graph.on('click', event => {
         if (event.nodes.length) return;
-        selected = event.edges[0] || null;
-        refreshEdges();
+        select(event.edges[0] || null);
         if (selected) {
             config.details.value = details();
             config.detailsDialogVisible.value = true;
@@ -296,22 +398,25 @@ export async function start(ui, source, config) {
         }
     }
 
-    function updateWatched(id) {
-        const zone = state.zones[id], zid = zoneId(id);
+    function updateWatched(id, updates, removed) {
         const previous = watchedEdges.get(id) || [];
+        const keys = new Set();
+        for (const satellite of state.zones[id].serving) {
+            const edge = serviceEdge(id, satellite);
+            keys.add(edge.id);
+            if (edgeStyles.has(edge.id)) continue;
+            edgeStyles.set(edge.id, edge);
+            updates.push(edgeStyle(edge));
+        }
         for (const key of previous) {
+            if (keys.has(key)) continue;
             edgeStyles.delete(key);
-            ui._edges.remove([key]);
+            removed.push(key);
         }
-        const keys = [];
-        for (const satellite of zone.serving) {
-            const edge = serviceEdge(id,satellite);
-            keys.push(edge.id);
-            edgeStyles.set(edge.id,edge);
-            ui._edges.update(edgeStyle(edge));
+        watchedEdges.set(id, [...keys]);
+        if (Boolean(previous.length) !== Boolean(keys.size)) {
+            ui._nodes.update({id: zoneId(id), color: {background: '#eadcf8', border: keys.size ? '#8153a2' : '#b91c1c'}});
         }
-        watchedEdges.set(id,keys);
-        ui._nodes.update({id:zid,color:{background:'#eadcf8',border:keys.length?'#8153a2':'#b91c1c'}});
     }
     const watchedEdges = new Map();
     function serviceEdge(id,satellite) {
@@ -320,11 +425,22 @@ export async function start(ui, source, config) {
             title:'Zone 服务关系 / Zone service'};
     }
 
+    function zoneVertex(id, slot) {
+        const region = state.layout.zones;
+        const zone = state.zones[id], prefix = zone.prefix;
+        return {id: zoneId(id), type: 'network', collapsed: false, shape: 'diamond', size: 24, font: {size: 22},
+            label: `${id}\n${prefix || '未分配 IP'}`, title: '关注的 Zone / Watched Zone',
+            x: region.x + slot % region.columns * region.dx, y: region.y + Math.floor(slot / region.columns) * region.dy, fixed: true, physics: false,
+            color: {background: '#eadcf8', border: zone.serving.length ? '#8153a2' : '#b91c1c'},
+            object: {Id: zoneId(id), meta: {emulatorInfo: {name: id, scope: 'Zone', prefix, type: 'local'},
+                relation: {parent: new Set()}}}};
+    }
+
     function render() {
         const nodes = Object.values(state.nodes).map(node => {
             const meta = {name: node.name, displayname: node.name, role: node.role, asn: node.asn,
                 nets: node.interfaces.flatMap(item => item.addresses.map(address => ({name: item.name, address})))};
-            const object = {Id: node.container, Names: ['/' + node.container_name], Labels: {}, NetworkSettings: {Networks: {}},
+            const object = {Id: node.container, Names: ['/' + node.container_name], Labels: node.labels || {}, NetworkSettings: {Networks: {}},
                 meta: {emulatorInfo: meta, relation: {parent: new Set()}}};
             const vertex = {id: node.container, type: 'node', object, collapsed: false,
                 label: node.role === 'Satellite' ? String(node.slot) : node.name,
@@ -337,17 +453,9 @@ export async function start(ui, source, config) {
             if (!fitted || !ui._nodes.get(node.container)) Object.assign(vertex, {x: node.x, y: node.y, fixed: true});
             return vertex;
         });
-        source._nodes = nodes.map(node => node.object);
-        const region = state.layout.zones;
-        for (const [id, slot] of watched) {
-            const zone = state.zones[id], prefix = zone.prefix;
-            nodes.push({id: zoneId(id), type: 'network', collapsed: false, shape: 'diamond', size: 24, font: {size: 22},
-                label: `${id}\n${prefix || '未分配 IP'}`, title: '关注的 Zone / Watched Zone',
-                x: region.x + slot % region.columns * region.dx, y: region.y + Math.floor(slot / region.columns) * region.dy, fixed: true, physics: false,
-                color: {background: '#eadcf8', border: zone.serving.length ? '#8153a2' : '#b91c1c'},
-                object: {Id: zoneId(id), meta: {emulatorInfo: {name: id, scope: 'Zone', prefix, type: 'local'},
-                    relation: {parent: new Set()}}}});
-        }
+        source.setLiveNodes(nodes.map(node => node.object));
+        ui.allService.value = [...source.services];
+        for (const [id, slot] of watched) nodes.push(zoneVertex(id, slot));
         const ids = new Set(nodes.map(node => node.id));
         ui._nodes.remove(ui._nodes.getIds().filter(id => !ids.has(id)));
         ui._nodes.update(nodes);
@@ -363,45 +471,95 @@ export async function start(ui, source, config) {
         }
         ui._edges.remove(ui._edges.getIds().filter(id => !edgeStyles.has(id)));
         refreshEdges();
-        if (!fitted) { ui._graph.fit(); fitted = true; }
+        if (!fitted) {
+            ui._graph.fit();
+            const panel = document.querySelector('.tabs-panel');
+            const height = globalThis.innerHeight;
+            if (ui._graph.moveTo && height > 300) {
+                const reserved = Math.min(height * .32, panel.getBoundingClientRect().bottom + 44);
+                ui._graph.moveTo({position: ui._graph.getViewPosition(), scale: ui._graph.getScale() * (1 - reserved / height),
+                    offset: {x: 0, y: reserved / 2}});
+            }
+            fitted = true;
+        }
+        detailsDirty = true;
         showStatus();
     }
 
     function showStatus() {
-        status.innerText = `${state.phase} · ${state.seconds.toFixed(1)} s${state.period ? ' · cycle '+(Math.floor(state.elapsed/state.period)+1) : ''}` +
+        manual.hidden = !state.controls;
+        if (commandPhase && (state.phase !== commandPhase[0] || state.cycle !== commandPhase[1])) {
+            receipt.textContent = '';
+            commandPhase = null;
+        }
+        for (const [action, button] of commandButtons) {
+            button.hidden = action === 'start' ? !state.manual_start || state.phase !== 'ready' :
+                Boolean(state.manual_start && state.phase === 'ready');
+            button.disabled = Boolean((state.manual_start && commandPhase) || (state.manual_start &&
+                !(action === 'start' ? state.phase === 'ready' : action === 'restart' ?
+                    state.phase === 'drained' : ['drained', 'zero'].includes(state.phase))));
+        }
+        const phase = {ready: '首拍就绪 · 等待开始', zero: '同轨骨干态', resetting: '正在恢复同轨骨干'}[state.phase] || state.phase;
+        const summary = `${phase} · ${state.seconds.toFixed(1)} s${state.period ? ' · cycle '+state.cycle : ''}` +
             (state.service ? '\nUT → '+state.service : '') + `\n${byContainer.size} containers · ${linkMap.size} links · ` +
             `${watched.size} 关注的 Zone / watched Zones`;
+        if (status.textContent !== summary) status.textContent = summary;
+        const resources = state.resources;
+        if (resources && resources.at !== lastResourceSample) {
+            lastResourceSample = resources.at;
+            const gib = bytes => (bytes / 2 ** 30).toFixed(1);
+            const cores = value => value == null ? '…' : value.toFixed(2);
+            const stamp = new Date(resources.at).toLocaleTimeString();
+            resourcesPanel.style.display = 'block';
+            let text = `整机 CPU ${resources.host_cpu_percent.toFixed(1)}%（${resources.logical_cpus} 逻辑核）` +
+                ` · 已用 ${gib(resources.host_total - resources.host_available)} / ${gib(resources.host_total)} GiB`;
+            for (const [key, label] of [['nodes', '卫星 + GS'], ['helper', 'Runner helper']]) {
+                const group = resources[key];
+                if (group) text += `\n${label} · CPU ${cores(group.cpu_cores)} 核 · 内存 ${gib(group.memory_bytes)} GiB`;
+            }
+            for (const vm of resources.virtual_machines || []) {
+                text += `\n${vm.name} · CPU ${cores(vm.cpu_cores)} / ${vm.cpus} 核 · 已用 ${gib(vm.used)} / ${gib(vm.total)} GiB`;
+            }
+            resourcesPanel.textContent = text + ` · 采样 ${stamp}`;
+        }
         // Do not replace an open native Zone selector while the user chooses.
-        if (config.detailsDialogVisible.value && !document.activeElement?.matches('[data-skyseed-zones]')) config.details.value = details();
+        if (detailsDirty && config.detailsDialogVisible.value && !document.activeElement?.matches('[data-skyseed-zones]')) {
+            config.details.value = details();
+            detailsDirty = false;
+        }
     }
 
-    async function update() {
+    async function update(changeSet) {
         try {
-            const query = state ? '?' + new URLSearchParams({since: state.revision, run: state.run}) : '';
-            const response = await fetch('/api/v1/skyseed' + query);
-            const value = await response.json();
-            if (!value.ok) throw new Error(value.result);
             if (stopped) return;
-            const {delta,...change} = value.result;
+            const {delta,...change} = changeSet;
             if (delta) {
+                const oldService = state.service;
                 Object.assign(state,change);
+                if (oldService !== state.service && byContainer.get(selected)?.role === 'UT') detailsDirty = true;
                 let refreshSelected = false;
+                const changedEdges = [], removedEdges = [];
                 for (const [id,link] of Object.entries(delta.links)) {
                     const old = linkMap.get(id);
-                    if (Boolean(old) !== Boolean(link) && (old || link).ends.some(
-                        end => state.nodes[end.node].container === selected)) refreshSelected = true;
+                    const touchesSelected = (old || link)?.ends.some(end => state.nodes[end.node].container === selected);
+                    if (id === selected || touchesSelected) detailsDirty = true;
+                    if (touchesSelected && Boolean(old) !== Boolean(link)) refreshSelected = true;
                     setLink(id,link);
                     if (link) {
                         const edge = linkStyle(link);
+                        const previous = edgeStyles.get(id);
                         edgeStyles.set(id,edge);
-                        ui._edges.update(edgeStyle(edge));
+                        if (!previous || previous.from !== edge.from || previous.to !== edge.to ||
+                            previous.title !== edge.title || previous.dashes !== edge.dashes) changedEdges.push(edgeStyle(edge));
                     } else {
                         edgeStyles.delete(id);
-                        ui._edges.remove([id]);
+                        if (old) removedEdges.push(id);
                     }
                 }
                 for (const [id,serving] of Object.entries(delta.zones)) {
                     const zone = state.zones[id];
+                    if (selected === zoneId(id) || relatedZones.get(selected)?.includes(id) ||
+                        serving.some(sat => state.nodes[sat].container === selected)) detailsDirty = true;
                     for (const sat of zone.serving) {
                         const container = state.nodes[sat].container;
                         relatedZones.set(container,(relatedZones.get(container) || []).filter(z=>z!==id));
@@ -411,8 +569,10 @@ export async function start(ui, source, config) {
                         const container=state.nodes[sat].container;
                         relatedZones.set(container,[...(relatedZones.get(container)||[]),id]);
                     }
-                    if (watched.has(id)) updateWatched(id);
+                    if (watched.has(id)) updateWatched(id, changedEdges, removedEdges);
                 }
+                if (removedEdges.length) ui._edges.remove(removedEdges);
+                if (changedEdges.length) ui._edges.update(changedEdges);
                 if (refreshSelected && config.detailsDialogVisible.value) {
                     const node = byContainer.get(selected);
                     if (node) {
@@ -452,8 +612,9 @@ export async function start(ui, source, config) {
                 const orbits = new Map();
                 for (const node of Object.values(state.nodes)) {
                     if (node.role !== 'Satellite') continue;
-                    if (!orbits.has(node.group)) orbits.set(node.group, {name: node.group, x: 0, y: 0, count: 0});
-                    const orbit = orbits.get(node.group);
+                    const path = node.membership || node.group;
+                    if (!orbits.has(path)) orbits.set(path, {name: node.group, x: 0, y: 0, count: 0});
+                    const orbit = orbits.get(path);
                     orbit.x += node.x;
                     orbit.y += node.y;
                     orbit.count++;
@@ -476,18 +637,42 @@ export async function start(ui, source, config) {
             render();
         } catch (error) {
             status.innerText = String(error.message || error);
-        } finally {
-            if (!stopped) timer = setTimeout(update, 1000);
         }
     }
-    await update();
+    let seq;
+    const live = openLive(frame => {
+        if (stopped) return;
+        if (frame.type === 'snapshot') {
+            seq = frame.seq;
+            update(frame.state);
+        } else if (frame.type === 'clock' && state) {
+            Object.assign(state, frame.clock);
+            showStatus();
+        } else if (frame.type === 'events' && state) {
+            const links = {}, zones = {};
+            for (const event of frame.events) {
+                if (event.seq !== ++seq) {
+                    status.innerText = 'Stream sequence gap; reload the map';
+                    return;
+                }
+                if (event.type === 'packet') recorder.packet(event);
+                else if (event.type.startsWith('link.')) links[event.link_id] = event.link || null;
+                else if (event.type === 'zone.update') zones[event.zone_id] = event.serving;
+                else if (event.type === 'ut.attachment') state.service = event.serving;
+                else if (event.type === 'phase') state.phase = event.phase;
+            }
+            if (Object.keys(links).length || Object.keys(zones).length) update({delta: {links, zones}});
+        }
+    }, message => { status.innerText = message; });
+    source.setSniffFilter = async filter => (await live.request('capture.set', {filter})).currentFilter;
     return () => {
         stopped = true;
-        clearTimeout(timer);
+        live.close();
+        clearTimeout(flashBatch);
         flashes.forEach(clearTimeout);
         document.removeEventListener('change', onChange);
         document.removeEventListener('click', onAction);
-        stopCapture();
+        recorder.close();
         controls.remove();
     };
 }

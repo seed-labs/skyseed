@@ -1,5 +1,6 @@
 """Save the fixed S4 experiment settings beside its plans."""
 import json
+from skyseed.pc.physical.link_candidate_model import MIN_GROUND_ELEVATION_DEG
 from .perturbation import outage_description
 
 
@@ -26,8 +27,8 @@ def save_configuration(output, pc, duration, route_evaluations):
                "routing": {"model": type(network.routing_model).__name__,
                            "ground_stations_per_zone": network.routing_model.ground_stations_per_zone,
                            "associations": associations,
-                           "service_min_elevation_deg": network.service_assignment_model.min_elevation_deg,
-                           "ground_min_elevation_deg": pc.get_layer("physical-layer").candidate_model.min_ground_elevation_deg},
+                           "service_min_elevation_deg": MIN_GROUND_ELEVATION_DEG,
+                           "ground_min_elevation_deg": MIN_GROUND_ELEVATION_DEG},
                "perturbation": outage_description(link.perturbation_model)}
     (output / "build.json").write_text(json.dumps(summary, indent=2) + "\n")
 

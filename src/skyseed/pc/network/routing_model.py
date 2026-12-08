@@ -1,4 +1,4 @@
-"""Routing contract and GZ's destination-rooted path/label computation."""
+"""Routing contract and GZ's ground-rooted path and downstream label computation."""
 from collections import deque
 from dataclasses import dataclass
 from math import cos, radians, sin
@@ -26,6 +26,12 @@ class GZRouteEvaluation:
     assignments: Mapping
     associations: Mapping
     paths: Mapping  # (source node, RouteDestination) -> node tuple or None
+
+
+@dataclass(frozen=True, slots=True, eq=False)
+class _SatelliteComponent:
+    """Identity changes with the directed satellite topology of this component."""
+    reciprocal: bool
 
 
 class GroundStationZoneRoutingModel:
@@ -68,6 +74,8 @@ class GroundStationZoneRoutingModel:
     def _prepare_scene(self, scene):
         if self._scene is scene:
             return
+        self._trees.clear()
+        self._component_signatures.clear()
         self._satellites = {node.node_id for node in scene.get_satellites()}
         self._grounds = {node.node_id: node for node in scene.get_ground_stations()}
         associations = {}
@@ -87,7 +95,12 @@ class GroundStationZoneRoutingModel:
     def _graph(self, links):
         forward = {node: [] for node in self._satellites | self._grounds.keys()}
         reverse = {node: [] for node in forward}
+        one_way_satellites = set()
         for link in links.values():
+            if not link.candidate.bidirectional:
+                first, second = link.candidate.endpoints
+                if first in self._satellites and second in self._satellites:
+                    one_way_satellites.add(first)
             for source, report in link.candidate.reports.items():
                 peer = report.peer_id
                 if source not in self._satellites and peer not in self._satellites:
@@ -96,8 +109,8 @@ class GroundStationZoneRoutingModel:
                 reverse[peer].append(source)
         forward = {node: tuple(sorted(peers)) for node, peers in forward.items()}
         reverse = {node: tuple(sorted(peers)) for node, peers in reverse.items()}
-        # Reuse destination trees when their satellite component and GS access
-        # edges are unchanged. Property-only updates never invalidate hop paths.
+        # Component tokens cover directed satellite edges. Each GS tree tracks
+        # its own access edges separately; GSs cannot act as relays.
         components, signatures = {}, {}
         for node in sorted(self._satellites):
             if node in components:
@@ -109,42 +122,55 @@ class GroundStationZoneRoutingModel:
                     if peer in self._satellites and peer not in members:
                         members.add(peer)
                         pending.append(peer)
-            signature = tuple((member, forward[member], reverse[member]) for member in sorted(members))
+            signature = tuple((member, tuple(peer for peer in forward[member] if peer in self._satellites))
+                              for member in sorted(members))
             old = self._component_signatures.get(node)
-            token = old[1] if old is not None and old[0] == signature else object()
+            token = (old[1] if old is not None and old[0] == signature
+                     else _SatelliteComponent(members.isdisjoint(one_way_satellites)))
             signatures[node] = (signature, token)
             for member in members:
                 components[member] = token
         self._component_signatures = signatures
         return forward, reverse, components
 
-    def _tree(self, target, forward, reverse, components):
-        roots = (target,) if target in self._satellites else reverse[target]
-        tokens = frozenset(components[root] for root in roots if root in components)
-        dependency = (tokens, reverse[target])
-        old = self._trees.get(target)
+    def _ground_tree(self, ground, outbound, forward, reverse, components):
+        # Outbound BFS discovers the lexicographically first shortest path from
+        # the GS. Inbound BFS measures distance to it; ties must be resolved in
+        # forwarding order, which can differ from reversing the outbound path.
+        adjacency = forward if outbound else reverse
+        roots = adjacency[ground]
+        attached = frozenset(components[node] for node in roots)
+        dependency = (roots, attached)
+        key = (ground, outbound)
+        old = self._trees.get(key)
         if old is not None and old[0] == dependency:
             return old[1]
-        distances = {target: 0}
-        queue = deque([target])
+        shared = (forward[ground] == reverse[ground]
+                  and all(component.reciprocal for component in attached))
+        distances = {ground: 0}
+        steps = {}
+        queue = deque([ground])
         while queue:
             current = queue.popleft()
-            for predecessor in reverse[current]:
-                if predecessor in distances:
-                    continue
-                distances[predecessor] = distances[current] + 1
-                if predecessor in self._satellites:
-                    queue.append(predecessor)
-        next_hops = {}
-        for node, distance in distances.items():
-            if node == target:
-                continue
-            next_hops[node] = next(peer for peer in forward[node]
-                                   if (peer in self._satellites or peer == target)
-                                   and distances.get(peer) == distance - 1)
-        tree = (distances, next_hops)
-        self._trees[target] = (dependency, tree)
-        return tree
+            for peer in adjacency[current]:
+                if peer in self._satellites and peer not in distances:
+                    distances[peer] = distances[current] + 1
+                    steps[peer] = current
+                    queue.append(peer)
+        if outbound or shared:
+            self._trees[ground, True] = (dependency, steps)
+        if not outbound or shared:
+            # Even with shared distances the two forwarding-order tie breaks
+            # can select different paths. Derive the return step independently.
+            inward = {} if shared else steps
+            for node in steps:
+                closer = distances[node] - 1
+                for peer in forward[node]:
+                    if distances.get(peer) == closer:
+                        inward[node] = peer
+                        break
+            self._trees[ground, False] = (dependency, inward)
+        return self._trees[key][1]
 
     def compute_routes(self, scene, timestamp, link_plans):
         self._prepare_scene(scene)
@@ -165,25 +191,35 @@ class GroundStationZoneRoutingModel:
                 ground_destination = RouteDestination("node", ground)
                 demands.setdefault(ground_destination, (ground, set()))[1].add(serving)
         tables = {}
-        used_targets = set()
+        snapshot_trees = {}
         for destination, (target, sources) in demands.items():
-            distances, next_hops = self._tree(target, forward, reverse, components)
-            used_targets.add(target)
-            required = set()
+            outbound = target in self._satellites
+            distances = {}
+            next_hops = {}
             receivers = set()
             for source in sorted(sources):
-                if source not in distances:
+                ground, satellite = (source, target) if outbound else (target, source)
+                key = (ground, outbound)
+                if key not in snapshot_trees:
+                    snapshot_trees[key] = self._ground_tree(ground, outbound, forward, reverse, components)
+                steps = snapshot_trees[key]
+                if satellite not in steps:
                     paths[(source, destination)] = None
                     continue
-                path = [source]
-                while path[-1] != target:
-                    path.append(next_hops[path[-1]])
+                path = [satellite]
+                while path[-1] != ground:
+                    path.append(steps[path[-1]])
+                if outbound:
+                    path.reverse()
                 paths[(source, destination)] = tuple(path)
-                required.update(path)
                 receivers.update(path[1:])
+                distances[target] = 0
+                for index, (node, peer) in enumerate(zip(path, path[1:])):
+                    distances[node] = len(path) - index - 1
+                    next_hops[node] = peer
             # Egress first: its local binding becomes its predecessors' outgoing
             # label. Continue upstream in increasing distance, sharing branches.
-            for node in sorted(required, key=lambda node: (distances[node], node)):
+            for node in sorted(distances, key=lambda node: (distances[node], node)):
                 table = tables.setdefault(node, {})
                 exit = None if node == target else LogicalExit((node, next_hops[node]), node)
                 if self.label_forwarding:
@@ -205,7 +241,7 @@ class GroundStationZoneRoutingModel:
                 else:
                     rule = ForwardingRule(destination, "deliver" if exit is None else "forward", exit)
                     table[rule.key] = rule
-        self._trees = {target: tree for target, tree in self._trees.items() if target in used_targets}
+        self._trees = {key: tree for key, tree in self._trees.items() if key in snapshot_trees}
         if self.observer is not None:
             self.observer(GZRouteEvaluation(timestamp, assignments, self._associations,
                                             MappingProxyType(paths)))

@@ -103,6 +103,8 @@ links/endpoints are allocated on first reference. Names are stable within this
 compiler and saved plans; different first-reference orders in separate compiler
 instances need not assign the same addresses or ports.
 
+Each compiled link interval takes its starting shaping values from the interval's initial links. Each update emits the directions whose encoded netem parameters change. Establishment always configures both directions.
+
 | Instruction | Concrete effect required of Runner |
 |---|---|
 | `veth.create` | Create one pair, place endpoints in their recorded node services |
@@ -142,10 +144,10 @@ distribution protocol runs in the nodes.
 
 | BPF map | Key → value | Owner/use |
 |---|---|---|
-| `active_generation` | slot 0 → published generation ID | Shared across nodes; Runner publishes once when due |
-| `generation_readers` | generation → active reader count | Shared; protects generation data while a rule is read |
-| `node_versions` | generation → node's data version | Node-local; unchanged nodes reuse data versions |
-| `rule_versions` | data version → immutable inner rule map | Node-local prepared versions |
+| `active_generation` | slot 0 → published generation ID | Private selector updated when this node changes |
+| `generation_readers` | generation → active reader count | Private counters protecting this node’s readers |
+| `node_versions` | local generation → table slot | Private binding for this node’s own update |
+| `rule_versions` | fixed slot → inner rule map | Node-local prepared versions |
 | inner LPM rule map | prefix length + kind + match → action, logical port, outgoing label | Exact labels (`kind=0`, 64 bits); IPv4 classification (`kind=1`, 32 + prefix bits) |
 | `port_bindings` | logical port → actual ifindex, source MAC, peer MAC | Runner binds/unbinds link resources |
 
@@ -158,23 +160,9 @@ deliver=5. Unknown/missing matches and unavailable output ports drop.
 The program copies one selected action before returning to TC. Push/pop filters
 consume that decision without consulting a newer table. TC's native `mpls`
 actions manage headroom and protocol changes; BPF owns the label/exit decision.
-Runner prepares each generation's node-to-version mappings and new tables, then
-publishes one shared generation ID. Nodes due to change select new versions;
-others retain their versions. IDs are nonzero and never reused in a run.
-The program pins a reader, rechecks publication, copies the selected rule and
-releases the reader. A publication race retries at most three times; if no stable
-selection is acquired it drops. Runner reclaims a retired generation only after
-its reader count is zero, and a version only after no retained generation refers
-to it. Push/pop continuations use the copied action, not generation-owned data.
-All changes for one node at one timestamp form one prepared table; input batch
-order resolves ties. Initial/context records are used only when restoring a
-stream, not redelivered while continuing it.
-No packet carries a network-wide table version, so Delivery timing differences
-between nodes remain observable.
+Runner assigns versions within each node. A reader registers against the selected version, checks the selector, copies the rule and releases its reference. Runner switches the selectors of changed nodes when due. Registration binds three rule tables to fixed slots. Once readers leave the old table, Runner can reuse its slot by applying the changes that table missed. A receipt for several nodes records the last selector switch in the batch.
 
-Runner must reuse the two `targets.bpf_program.shared_maps` across **all nodes**;
-the remaining maps are shared by the five programs within each node. It attaches
-the ordered pipeline in `targets.bpf_program.pipeline`. Node-local originated
+The five programs on each node share its maps. New plans declare an empty `targets.bpf_program.shared_maps`. The current Runner also accepts the existing instruction and ELF layout in older plans, instantiates maps per node and attaches the ordered `targets.bpf_program.pipeline`. Node-local originated
 traffic needs a dedicated ingress veth and prefix routes into it; its MTU is
 1500, with 1504-byte dynamic links for the label overhead. Runner also installs
 node identity addresses and current local-delivery prefixes. These are runtime

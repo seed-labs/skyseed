@@ -6,8 +6,7 @@ from skyseed import Scene, SkyBase, SkyEmulator
 from tools.deployment.build_images import build_images
 
 
-if __name__ == "__main__":
-    output = Path(__file__).parent / "output"
+def main(output: Path):
     scene = Scene.load(output / "scene/scene.scene")
     seed = output / "seed"
     seed.mkdir(parents=True, exist_ok=True)
@@ -32,3 +31,7 @@ if __name__ == "__main__":
     # Repository Tool: build reusable Docker images from SEED output.
     build_images(seed / "deployment")
     print(f"Reusable emulator, Compose and images ready: {seed}")
+
+
+if __name__ == "__main__":
+    main(Path(__file__).parent / "output")

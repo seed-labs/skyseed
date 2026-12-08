@@ -17,9 +17,15 @@ class Element {
 }
 class DataSet {
     data = new Map();
+    updated = [];
     get(id) { return this.data.get(id); }
     getIds() { return [...this.data.keys()]; }
-    update(items) { for (const item of Array.isArray(items) ? items : [items]) this.data.set(item.id, {...this.data.get(item.id), ...item}); }
+    update(items) {
+        for (const item of Array.isArray(items) ? items : [items]) {
+            this.updated.push(item.id);
+            this.data.set(item.id, {...this.data.get(item.id), ...item});
+        }
+    }
     remove(ids) { for (const id of ids) this.data.delete(id); }
 }
 const listeners = {}, root = new Element('div'), timers = new Map(), storage = new Map();
@@ -57,24 +63,33 @@ state.revision = 1;
 const transit = state.links[1].ends[0], kernelIndex = transit.index;
 delete transit.index;  // Compiled endpoints carry names and MACs, not kernel indices.
 let transitInspects = 0;
-global.fetch = async url => {
-    let result;
-    if (url.endsWith('/node/a')) {
-        transitInspects++;
-        result = {container_state: 'running', interfaces: [{name: transit.name, index: kernelIndex}]};
-    } else if (url.includes('/node/')) result = {container_state: 'running', interfaces: []};
-    else if (url.includes('?since=')) result = {revision: 2, updated: Date.now()/1000,
-        delta: {links: {}, zones: {z1: state.zones.z1.serving}}};
-    else result = {...state, updated: Date.now()/1000};
-    return {json: async () => ({ok: true, result: structuredClone(result)})};
+global.location = {href: 'http://localhost/pro/map'};
+let socket, seq = 0;
+function deliver(frame) { socket.onmessage({data: JSON.stringify(frame)}); }
+global.WebSocket = class {
+    readyState = 1;
+    constructor() {
+        socket = this;
+        queueMicrotask(() => deliver({type: 'snapshot', seq, state}));
+    }
+    send(raw) {
+        const {type, request_id, node_id} = JSON.parse(raw);
+        assert.equal(type, 'node.get');
+        if (node_id === 'a') transitInspects++;
+        deliver({type: 'node.details', request_id, node_id, container_state: 'running', interfaces: []});
+    }
+    close() { this.onclose(); }
 };
+const change = event => deliver({type: 'events', events: [{seq: ++seq, ...event}]});
+const packet = (text, link_id, name) => change({type: 'packet', node_id: 'a', text, link_id, interface: name,
+    observed_at: new Date().toISOString(), sim_time_ms: 10000, cycle: 1});
 const events = {}, opened = [], logs = [];
-const ui = {_events: [], _recording: false,
+const ui = {allService: {value: []}, _events: [], _recording: false,
     recordStartStop() { this._recording = !this._recording; if (this._recording) this._events = []; },
     _nodes: new DataSet(), _edges: new DataSet(), _flashQueue: new Set(),
     start: async () => {}, createWindow: (...args) => opened.push(args),
     _graph: {setOptions() {}, fit() {}, selectNodes() {}, off() {}, on(name, callback) { events[name] = callback; }}};
-const source = {_packetEventHandler: event => { logs.push(event);
+const source = {services: new Set(), setLiveNodes(nodes) { this._nodes = nodes; }, _packetEventHandler: event => { logs.push(event);
     if (ui._recording) ui._events.push({source: event.source, lines: [event.data.trim()]}); }, on(name, callback) { this[name] = callback; }};
 const config = {details: {value: []}, detailsDialogVisible: {value: false}};
 const stop = await start(ui, source, config);
@@ -83,16 +98,24 @@ assert.equal(ui._nodes.get('zone:z2'), undefined);
 assert.equal(source._nodes.length, 4, 'logical Zones never enter container capture inventory');
 assert.equal(ui._edges.get('ut-a').hidden, false);
 assert.equal(ui._edges.get('a-b').hidden, true);
+ui._edges.updated.length = 0;
+await ui._updateInfoPlateWith('ut');
+assert.deepEqual(ui._edges.updated, [], 'the always-visible UT link requires no repaint');
 await ui._updateInfoPlateWith('gs');
+assert.deepEqual(ui._edges.updated, ['b-gs'], 'only the newly revealed GS link changes');
 assert.equal(ui._edges.get('b-gs').hidden, false);
 assert.equal(ui._edges.get('a-b').hidden, true);
-// Start native recording, then receive a fragmented tcpdump line.
+packet('12:00:00.123456 lo In ifindex 1 IP 127.0.0.1', null, 'lo');
+await new Promise(resolve => setImmediate(resolve));
+assert.equal(transitInspects, 0, 'named interfaces outside the topology require no Docker lookups');
+logs.length = 0;
+// A resolved packet reaches native recording and highlights the corresponding edge.
 const captureControls = root.children[1], record = captureControls.children[0];
 record.onclick();
-source.packet({source: 'a', data: '12:00:'});
-source.packet({source: 'a', data: `01.123456 ifindex ${kernelIndex} MPLS (label 31)\n`});
+packet('12:00:01.123456 ifindex 21 MPLS (label 31)', 'a-b', transit.name);
 await new Promise(resolve => setImmediate(resolve));
-assert.equal(transitInspects, 1);
+assert.equal(transitInspects, 0);
+await advance(24);
 assert.equal(ui._edges.get('a-b').hidden, false, 'traffic reveals links outside selection');
 assert.equal(ui._edges.get('a-b').width, 4);
 assert.ok(logs[0].data.includes('label 31'));
@@ -101,15 +124,18 @@ const captured = JSON.stringify(ui._events[0]);
 assert.equal(ui._events[0].node, 'a');
 assert.equal(ui._events[0].interface.edge, 'a-b');
 record.onclick();
-source.packet({source: 'a', data: '12:00:02.123456 unrelated packet\n'});
+packet('12:00:02.123456 unrelated packet', null, null);
 assert.equal(ui._events.length, 1, 'stop recording preserves events while capture continues');
 await advance(2500);
+await advance(24);
 assert.equal(ui._edges.get('a-b').hidden, true);
 function choose(id) {
     const target = new Element('select'); target.setAttribute('data-skyseed-zones', ''); target.value = id;
     listeners.change({target});
 }
+ui._nodes.updated.length = 0;
 choose('z2');
+assert.ok(ui._nodes.updated.every(id => id === 'zone:z2'), 'watching a Zone leaves all real nodes in place');
 const firstPosition = [ui._nodes.get('zone:z1').x, ui._nodes.get('zone:z1').y];
 const secondPosition = [ui._nodes.get('zone:z2').x, ui._nodes.get('zone:z2').y];
 assert.notDeepEqual(firstPosition, secondPosition);
@@ -119,7 +145,7 @@ assert.ok(ui._nodes.get('zone:z2'), 'changing selection keeps a watched Zone');
 events.doubleClick({nodes: ['a']});
 assert.deepEqual(opened, [['a', 'a']]);
 state.zones.z1.serving = ['b'];
-await advance(1000);
+change({type: 'zone.update', zone_id: 'z1', serving: ['b']});
 assert.equal(JSON.stringify(ui._events[0]), captured, 'record retains interface facts through later snapshots');
 assert.equal(ui._edges.get('service:z1:a'), undefined);
 assert.ok(ui._edges.get('service:z1:b'));

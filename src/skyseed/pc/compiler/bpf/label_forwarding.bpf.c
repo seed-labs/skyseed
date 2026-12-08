@@ -32,7 +32,7 @@ struct rule_table {
     TYPE(value, struct rule_value);
 };
 struct rule_table rules_template SEC(".maps");
-/* Shared by all nodes: one publication selects their prepared versions. */
+/* Each node owns its active selector and reader counters. */
 struct {
     UINT(type, BPF_MAP_TYPE_ARRAY);
     UINT(max_entries, 1);
@@ -46,7 +46,7 @@ struct {
     TYPE(key, __u32);
     TYPE(value, __u64);
 } generation_readers SEC(".maps");
-/* Node-local: unchanged nodes can reuse one table across generations. */
+/* Node-local version bindings retain the existing label program ABI. */
 struct {
     UINT(type, BPF_MAP_TYPE_HASH);
     UINT(max_entries, 128);

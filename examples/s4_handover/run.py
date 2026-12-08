@@ -4,14 +4,18 @@ from datetime import datetime
 from functools import partial
 import json
 from pathlib import Path
+import sys
+
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from skyseed import Scene, Deployment, Runner, load_plans
-from experiment.console import RunConsole
-from experiment.repetition import RepeatedPlans
-from experiment.ut import TerminalAttachment
 from tools.internet_map import InternetMap, ensure_image
-from experiment.map_store import map_store
-from experiment.ut.map import display_terminal
+from examples.s4_handover.experiment.console import RunConsole
+from examples.s4_handover.experiment.repetition import RepeatedPlans
+from examples.s4_handover.experiment.ut import TerminalAttachment
+from examples.s4_handover.experiment.map_store import map_store
+from examples.s4_handover.experiment.ut.map import display_terminal
 
 
 # Manual testing keeps nodes and application sockets alive across 600 s cycles.
@@ -30,15 +34,15 @@ def live_map(scene, deployment, repetition, run_output, store, build):
     )
 
 
-if __name__ == "__main__":
-    output = Path(__file__).parent / "output"
+def main(output: Path):
     if SHOW_MAP:
         ensure_image()
     scene = Scene.load(output / "scene/scene.scene")
     plans = output / "plans/physical/bpf.plan"
     run_output = output / "runs" / datetime.now().strftime("run-%Y%m%d-%H%M%S")
     build = json.loads((output / "build.json").read_text())
-    deployment = Deployment(output / "seed/deployment", project="skyseed-s4",
+    project = "skyseed-s4" if output.parent.name == "s4_handover" else "skyseed-" + output.parent.name.replace("_", "-")
+    deployment = Deployment(output / "seed/deployment", project=project,
                             compose_file="docker-compose.runtime.yml")
     console = RunConsole(output, run_output, build)
 
@@ -62,3 +66,7 @@ if __name__ == "__main__":
         console.close()
 
     print(f"Runtime records: {run_output}")
+
+
+if __name__ == "__main__":
+    main(Path(__file__).parent / "output")

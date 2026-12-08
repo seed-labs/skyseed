@@ -103,7 +103,7 @@ reports = physical.candidates(snapshot, ["Beijing"])
 |---|---|
 | `CircularOrbitPositionModel`（默认） | Scene 共享轨道或 `circular-orbit/v1` → ECEF 位置和速度 |
 | `SGP4PositionModel` | `sgp4-tle/v1` → SGP4 在 TEME 中传播 → ECEF 位置和速度 |
-| `GeometricCandidateModel`（默认） | WGS84 可见性；星间距离 ≤ 6000 km；地面仰角 ≥ 5°；可选星地距离上限；时延 = 距离 / 光速 |
+| `GeometricCandidateModel`（默认） | WGS84 可见性；星间距离 ≤ 6000 km；地面仰角 ≥ 25°；可选星地距离上限；时延 = 距离 / 光速 |
 
 圆轨道和 SGP4 都属于内置位置实现，遵守相同的结果合同。新建层默认选择圆轨道；
 TLE 输入通过 `set_position_model` 选择 `SGP4PositionModel`。

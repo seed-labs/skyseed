@@ -18,7 +18,6 @@ def library():
         "bpf_object__next_program": (pointer, [pointer, pointer]),
         "bpf_map__name": (string, [pointer]),
         "bpf_map__fd": (integer, [pointer]),
-        "bpf_map__reuse_fd": (integer, [pointer, integer]),
         "bpf_map__set_max_entries": (integer, [pointer, C.c_uint32]),
         "bpf_program__name": (string, [pointer]),
         "bpf_program__fd": (integer, [pointer]),
@@ -104,7 +103,7 @@ def write_entries(fd, entries, *, batch=True):
 
 
 class BpfObject:
-    def __init__(self, content, shared=None):
+    def __init__(self, content):
         self.lib = library()
         buffer = C.create_string_buffer(content)
         self.pointer = self.lib.bpf_object__open_mem(buffer, len(content), None)
@@ -112,8 +111,6 @@ class BpfObject:
             raise OSError(C.get_errno(), "cannot open label ELF")
         try:
             declarations = self._inventory("map")
-            for name, fd in (shared or {}).items():
-                check(self.lib.bpf_map__reuse_fd(declarations[name], fd), f"reuse {name}")
             check(self.lib.bpf_object__load(self.pointer), "load label ELF")
             self.maps = {name: check(self.lib.bpf_map__fd(pointer), name)
                          for name, pointer in declarations.items()}

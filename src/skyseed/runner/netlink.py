@@ -6,7 +6,7 @@ from ipaddress import IPv4Address, IPv4Network, IPv4Interface
 import os
 import socket
 import struct
-from threading import local
+from threading import Lock, local
 
 
 _CALLS = local()
@@ -27,6 +27,15 @@ def _u32(kind: int, value: int) -> bytes:
 
 def _text(kind: int, value: str) -> bytes:
     return _attr(kind, value.encode() + b"\0")
+
+
+def _port_attributes(mac: str | None, mtu: int | None) -> bytes:
+    attrs = b""
+    if mac is not None:
+        attrs += _attr(1, bytes.fromhex(mac.replace(":", "")))
+    if mtu is not None:
+        attrs += _u32(4, mtu)
+    return attrs
 
 
 def _ifinfo(index: int = 0, flags: int = 0, change: int = 0) -> bytes:
@@ -55,11 +64,18 @@ class RouteSocket:
         self._socket.setsockopt(270, 10, 1)  # NETLINK_CAP_ACK
         self._socket.bind((0, 0))
         self._sequence = 0
+        self._exchange = Lock()
 
     def close(self) -> None:
         self._socket.close()
 
     def request(self, kind: int, payload: bytes, *, flags: int = 0) -> list[tuple[int, bytes]]:
+        # Link lifecycle and local delivery may use the same namespace socket.
+        # Its sequence number and matching ACK belong to a single exchange.
+        with self._exchange:
+            return self._request(kind, payload, flags)
+
+    def _request(self, kind: int, payload: bytes, flags: int) -> list[tuple[int, bytes]]:
         self._sequence += 1
         sequence = self._sequence
         packet = struct.pack("=IHHII", 16 + len(payload), kind, 1 | 4 | flags, sequence, 0) + payload
@@ -150,27 +166,37 @@ class RouteSocket:
 
 
     def create_veth(self, name: str, peer: str, peer_netns_fd: int, *,
-                    mac: str | None = None, group: int = 0, peer_group: int = 0) -> None:
-        address = b"" if mac is None else _attr(1, bytes.fromhex(mac.replace(":", "")))
+                    mac: str | None = None, peer_mac: str | None = None,
+                    mtu: int | None = None, peer_mtu: int | None = None,
+                    group: int = 0, peer_group: int = 0) -> None:
         queues = _u32(31, 1) + _u32(32, 1)  # IFLA_NUM_TX/RX_QUEUES
         peer_info = (_ifinfo() + _text(3, peer) + _u32(28, peer_netns_fd)
-                     + address + queues + _u32(27, peer_group))
+                     + _port_attributes(mac if peer_mac is None else peer_mac, peer_mtu)
+                     + queues + _u32(27, peer_group))
         data = _attr(1, peer_info)  # VETH_INFO_PEER
         info = _text(1, "veth") + _attr(2 | 0x8000, data)
-        self.request(16, _ifinfo() + _text(3, name) + address + queues
+        self.request(16, _ifinfo() + _text(3, name) + _port_attributes(mac, mtu) + queues
                      + _u32(27, group) + _attr(18 | 0x8000, info), flags=0x400 | 0x200)
 
     def create_dummy(self, name: str) -> None:
         info = _text(1, "dummy")
         self.request(16, _ifinfo() + _text(3, name) + _attr(18 | 0x8000, info), flags=0x400 | 0x200)
 
-    def native_ipv4(self, index: int) -> None:
+    def attach_access_port(self, index: int, bridge: int, vlan: int) -> None:
+        """Attach a new port on a VLAN-filtering bridge with default PVID zero."""
+        self.request(16, _ifinfo(index) + _u32(10, bridge))  # IFLA_MASTER
+        info = struct.pack("=BBHiII", socket.AF_BRIDGE, 0, 0, index, 0, 0)
+        vlan_info = _attr(2, struct.pack("=HH", 2 | 4, vlan))  # PVID | UNTAGGED
+        self.request(19, info + _attr(26 | 0x8000, vlan_info))  # RTM_SETLINK, IFLA_AF_SPEC
+        self.set_link(index, up=True)
+
+    def configure_endpoint(self, index: int, mac: str | None = None, mtu: int | None = None) -> None:
         # IFLA_AF_SPEC / AF_INET / IFLA_INET_CONF, indexed IPv4 devconf.
         # Only owned interfaces change; global and SEED interface settings remain intact.
         conf = b"".join(_u32(key, value) for key, value in ((1, 1), (4, 0), (6, 0), (8, 0)))
         inet = _attr(1 | 0x8000, conf)
         af = _attr(socket.AF_INET | 0x8000, inet)
-        self.request(16, _ifinfo(index) + _attr(26 | 0x8000, af))
+        self.request(16, _ifinfo(index) + _port_attributes(mac, mtu) + _attr(26 | 0x8000, af))
 
     def local_ingress_ipv4(self, index: int) -> None:
         # Fixed injection enters with an address owned by this same node.
@@ -203,14 +229,20 @@ class RouteSocket:
     def set_link(self, index: int, *, up: bool | None = None, mac: str | None = None,
                  mtu: int | None = None) -> None:
         payload = _ifinfo(index, int(bool(up)), int(up is not None))
-        if mac is not None:
-            payload += _attr(1, bytes.fromhex(mac.replace(":", "")))
-        if mtu is not None:
-            payload += _u32(4, mtu)
-        self.request(16, payload)
+        self.request(16, payload + _port_attributes(mac, mtu))
 
     def delete_link(self, index: int) -> None:
         self.request(17, _ifinfo(index))
+
+    def set_group(self, index: int, group: int) -> None:
+        self.request(16, _ifinfo(index) + _u32(27, group))
+
+    def group_members(self, group: int) -> set[int]:
+        members = set()
+        for kind, body in self.request(18, _ifinfo(), flags=0x300):
+            if kind == 16 and _inventory_attributes(body, 16).get(27) == struct.pack("=I", group):
+                members.add(struct.unpack_from("=i", body, 4)[0])
+        return members
 
     def delete_group(self, group: int) -> None:
         if type(group) is not int or not 0 < group <= 0xFFFFFFFF:

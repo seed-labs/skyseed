@@ -55,22 +55,22 @@ def test_interface_subclasses_only_need_their_business_method(epoch, scheduled_l
 
 
 def test_fractional_setup_crosses_requests_without_resampling(epoch, scheduled_layer):
-    layer = scheduled_layer(lambda seconds: mutual())
+    layer = scheduled_layer(lambda seconds: {} if seconds < 5 else mutual())
     observations = []
     layer.set_plan_model(PeriodicLinkPlanModel, model_options={
         'isl_setup_duration': timedelta(seconds=7.5), 'observer': observations.append})
     first = layer.generate_plan(epoch, epoch + timedelta(seconds=3))
-    second = layer.generate_plan(first.end_time, epoch + timedelta(seconds=7.5))
-    third = layer.generate_plan(second.end_time, epoch + timedelta(seconds=11))
+    second = layer.generate_plan(first.end_time, epoch + timedelta(seconds=12.5))
+    third = layer.generate_plan(second.end_time, epoch + timedelta(seconds=16))
     assert first.operations == second.operations == ()
     assert [(op.timestamp, op.kind) for op in third.operations] == [
-        (epoch + timedelta(seconds=7.5), 'establish')]
+        (epoch + timedelta(seconds=12.5), 'establish')]
     assert [observation.timestamp for observation in observations] == [
-        epoch + timedelta(seconds=seconds) for seconds in (0, 5, 10)]
+        epoch + timedelta(seconds=seconds) for seconds in (0, 5, 10, 15)]
     before = len(layer.physical.candidate_model.calls)
-    history = layer.generate_plan(epoch + timedelta(seconds=1), epoch + timedelta(seconds=9))
+    history = layer.generate_plan(epoch + timedelta(seconds=1), epoch + timedelta(seconds=14))
     assert len(layer.physical.candidate_model.calls) == before
-    assert history.state_at(epoch + timedelta(seconds=8)).keys() == {('a', 'b')}
+    assert history.state_at(epoch + timedelta(seconds=13)).keys() == {('a', 'b')}
 
 
 def test_segmented_and_whole_generation_adopt_the_same_events(epoch, scheduled_layer):
@@ -89,10 +89,10 @@ def test_segmented_and_whole_generation_adopt_the_same_events(epoch, scheduled_l
 
 
 def test_pending_disappearance_cancels_and_reselection_restarts_setup(epoch, scheduled_layer):
-    layer = scheduled_layer(lambda seconds: mutual() if seconds < 5 or seconds >= 10 else {})
-    plan = layer.generate_plan(epoch, epoch + timedelta(seconds=16))
+    layer = scheduled_layer(lambda seconds: mutual() if seconds == 5 or seconds >= 15 else {})
+    plan = layer.generate_plan(epoch, epoch + timedelta(seconds=21))
     assert [(op.timestamp, op.kind) for op in plan.operations] == [
-        (epoch + timedelta(seconds=15), 'establish')]
+        (epoch + timedelta(seconds=20), 'establish')]
 
 
 def test_delay_uses_last_adopted_value_and_independent_direction_clocks(epoch, scheduled_layer):

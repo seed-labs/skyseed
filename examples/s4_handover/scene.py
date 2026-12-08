@@ -1,9 +1,13 @@
 """Generate selected shells, real GS sites and geographic zones."""
-from datetime import datetime
 from pathlib import Path
 
 import yaml
 from skyseed import Scene
+
+if __package__:
+    from .experiment.gen1 import DATA, cohort, containing_zone, gen1_scene, save_scene
+else:
+    from experiment.gen1 import DATA, cohort, containing_zone, gen1_scene, save_scene
 
 
 # Select presets here; the rest of the example consumes the saved Scene.
@@ -25,12 +29,13 @@ STATIONS = {
 SOURCE_NAMES = {"Hoofddorp": "Hoofddorf"}
 
 
-def build_scene(shells=SHELLS):
-    data = Path(__file__).resolve().parents[2] / "data/starlink"
-    presets = yaml.safe_load((data / "shells.yaml").read_text())["shells"]
-    station_file = data / "ground_stations.yaml"
-    stations = yaml.safe_load(station_file.read_text())["ground_stations"]
+# These five earlier S4 sites are outside the 205-site cohort.
+OTHER_COUNTRIES = {"Cabo San Lucas": ("MX", "Mexico"), "Iqaluit": ("CA", "Canada"),
+                   "Virginia Beach": ("US", "United States"), "Aerzen": ("DE", "Germany"),
+                   "Toonpan": ("AU", "Australia")}
 
+
+def build_scene(shells=SHELLS):
     # This example's fixed traffic endpoints; models and UT read this metadata.
     scene = Scene(data={"experiment": {
         "ut_latitude_deg": 30.2741,
@@ -39,14 +44,11 @@ def build_scene(shells=SHELLS):
         "selection": "Hangzhou UT location; fixed before route calculation",
         "ground_station_source": "data/starlink/ground_stations.yaml, frozen 2026-08-25",
     }})
-    scene.create_constellation("Starlink")
-    for name in shells:
-        settings = dict(presets[name])
-        settings["epoch"] = datetime.fromisoformat(settings.pop("epoch_utc"))
-        scene.create_shell(name, constellation="Starlink", **settings)
-
+    countries = {s["ground_station_id"]: (s["country_code"], s["country_or_territory"]) for s in cohort()}
+    station_file = DATA / "ground_stations.yaml"
+    stations = yaml.safe_load(station_file.read_text())["ground_stations"]
+    selected = []
     for region, names in STATIONS.items():
-        group = scene.create_ground_station_group(region)
         for name in names:
             source_name = SOURCE_NAMES.get(name, name)
             matches = [station for station in stations if station["display_name"].startswith(f"Starlink Gateway - {source_name},")]
@@ -54,33 +56,10 @@ def build_scene(shells=SHELLS):
                 raise ValueError(f"GS {name!r} in {region!r}: expected one match for {source_name!r} "
                                  f"in {station_file}, found {len(matches)}")
             station, = matches
-            scene.create_ground_station(name, node_id=station["ground_station_id"], group=group.group_id,
-                                         latitude_deg=station["latitude_deg"],
-                                         longitude_deg=station["longitude_deg"], elevation_m=station["elevation_m"])
-    scene.create_default_zones()
-    experiment = scene.data["experiment"]
-    experiment["zone"] = containing_zone(scene, experiment["ut_latitude_deg"],
-                                         experiment["ut_longitude_deg"])
-    return scene
-
-
-def containing_zone(scene, latitude, longitude):
-    """Locate the UT in this example's rectangular default Zone grid."""
-    for zone in scene.get_endpoints("geographic-zone/v1"):
-        bounds = zone.data["bounds"]
-        west, east = bounds["west_deg"], bounds["east_deg"]
-        in_longitude = west <= longitude < east
-        if west > east:
-            in_longitude = longitude >= west or longitude < east
-        if bounds["south_deg"] <= latitude < bounds["north_deg"] and in_longitude:
-            return zone.endpoint_id
-    raise ValueError(f"UT location ({latitude}, {longitude}) is outside the Zone grid")
+            code, country = OTHER_COUNTRIES[name] if name in OTHER_COUNTRIES else countries.get(station["ground_station_id"], (None, None))
+            selected.append(dict(station, name=name, group=region, country_code=code, country_or_territory=country))
+    return gen1_scene(scene, shells, selected)
 
 
 if __name__ == "__main__":
-    output = Path(__file__).parent / "output/scene"
-    output.mkdir(parents=True, exist_ok=True)
-    scene = build_scene()
-    scene.dump(output / "scene.scene")
-    print(f"Scene saved: {len(scene.get_satellites())} satellites, "
-          f"{len(scene.get_ground_stations())} GS, {len(scene.endpoints)} zones")
+    save_scene(build_scene(), Path(__file__).parent)

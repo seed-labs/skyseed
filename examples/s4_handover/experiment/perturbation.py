@@ -54,7 +54,7 @@ class RegionalGroundOutage:
             for station in self.layer.scene.get_ground_stations():
                 if any(inside_region(station, region) for region in self.regions):
                     self.affected_stations.add(station.node_id)
-            epoch = self.layer.scene.get_shells()[0].epoch
+            epoch = plan.start_time
             self.outage_start = epoch + timedelta(seconds=self.start_seconds)
             self.outage_end = epoch + timedelta(seconds=self.end_seconds)
 

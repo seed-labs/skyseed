@@ -5,6 +5,7 @@ import os
 import subprocess
 import re
 import time
+from uuid import uuid4
 
 import pytest
 import yaml
@@ -33,7 +34,7 @@ def deployment(tmp_path, request):
             "labels": {"org.seedsecuritylabs.seedemu.meta.skyseed.scene_id": name,
                        "org.seedsecuritylabs.seedemu.meta.skyseed.scene_kind": "satellite"}}
     (tmp_path / "docker-compose.yml").write_text(yaml.safe_dump({"services": services}))
-    deployment = Deployment(tmp_path, project="skyseed-runner-live")
+    deployment = Deployment(tmp_path, project="skyseed-runner-live-" + uuid4().hex[:10])
     try:
         deployment.up()
         yield deployment, image
@@ -172,3 +173,52 @@ def test_runner_keeps_one_clock_and_drains_future_link_changes(deployment, tmp_p
     assert any(clock["origin"] + .5 < timestamp < withdrawn for timestamp in replies)
     assert not any(withdrawn + .1 < timestamp < restored for timestamp in replies)
     assert any(restored + .1 < timestamp < links[2]["started"] for timestamp in replies)
+
+
+def test_idle_network_accepts_forward_successors_without_restoration(deployment, tmp_path):
+    from dataclasses import replace
+    from skyseed import Runner
+    from skyseed.pc.compiler import PhysicalOperation
+
+    deployed, _ = deployment
+    plans, down, up = material(deployed.directory, "bpf")
+    facts = deployed.containers()
+
+    class Staged(Deployment):
+        def ready_batches(self):
+            yield {name: facts[name] for name in ("a", "b")}
+            # The first batch already has registered nodes and an actual live edge.
+            output = subprocess.check_output(["docker", "exec", facts["a"]["Id"], "ip", "-j", "link"])
+            assert {"ssidentity", "sslocalin", "sslocalout"} <= {item["ifname"] for item in json.loads(output)}
+            assert any(re.fullmatch("ss[0-9a-f]{12}", item["ifname"]) for item in json.loads(output))
+            yield {"c": facts["c"]}
+
+    with Runner(plans, Staged(deployed.directory), output=tmp_path / "resident") as runner:
+        helper = runner._channel.name
+        runner.run()
+        ping(facts["a"]["Id"], succeeds=True)
+        runner.run([down])
+        ping(facts["a"]["Id"], succeeds=False)
+        runner.run([up])
+        ping(facts["a"]["Id"], succeeds=True)
+        # Only the transit node changes. Cross multiple table reuses with
+        # traffic after each drained interval, independent of Docker exec latency.
+        route = plans[1]
+        middle = next(inst for op in route.initial_operations if op.target == "b"
+                      for inst in op.instructions if tuple(inst.parameters["destination"]) == ("node", "c"))
+        boundary = up.end_time
+        for kind in ("withdraw", "install", "withdraw", "install"):
+            item = replace(middle, parameters={**middle.parameters, "kind": kind})
+            change = PhysicalOperation(boundary, kind, "b", (item,))
+            end = boundary + timedelta(milliseconds=50)
+            successor = replace(route, start_time=boundary, end_time=end, initial_operations=(),
+                                context_operations=(), operations=(change,))
+            runner.run([successor])
+            ping(facts["a"]["Id"], succeeds=kind == "install")
+            boundary = end
+        assert runner._channel.name == helper
+        assert all(row["State"]["Pid"] == facts[name]["State"]["Pid"]
+                   for name, row in deployed.containers().items())
+    rows = list(map(json.loads, (tmp_path / "resident/execution.jsonl").read_text().splitlines()))
+    assert sum(row["kind"] == "ready" for row in rows) == 1
+    assert sum(row["kind"] == "drained" for row in rows) == 7

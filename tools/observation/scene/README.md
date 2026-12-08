@@ -23,6 +23,13 @@ python -m tools.observation.scene.inspection --scene path/to/input.scene --outpu
 
 Open `index.html` offline. The page displays the supplied Scene.
 
+Layer checkboxes show or hide individual shells and whole constellations. **Solo**
+shows one shell. Zoom with the wheel or slider, change the point size, and
+toggle orbit outlines separately. Pages with over 5,000 nodes initially draw a
+sample of actual satellite positions from each orbit, with outlines off. The
+plotted count and the full visible-layer count are shown next to the controls.
+Uncheck **Sample** to draw every position. The export always includes every node.
+
 - **Overview (default):** orbits, satellites and ground stations in one schematic.
   Selecting a group or node highlights it without hiding the rest; “Overview”
   restores the whole scene after isolation or a view change.

@@ -1,4 +1,6 @@
 """Convert selected Scene nodes into an AS's ordinary SEED inventories."""
+from collections import Counter
+
 from seedemu.core import AutonomousSystem, ExtensionNode, Node
 from skyseed.scene import Scene
 
@@ -41,6 +43,12 @@ class SkyAS(AutonomousSystem):
                 raise ValueError(f"Scene node or SEED name already exists: {record.node_id}")
             occupied.add(name)
             prepared.append((record, name))
+        # Number slots in the whole Scene, even when this AS loads only a subset.
+        slots, counts = {}, Counter()
+        for sat in scene.get_satellites():
+            if sat.orbit is not None:
+                counts[sat.orbit.group_id] += 1
+                slots[sat.node_id] = counts[sat.orbit.group_id]
         for record, name in prepared:
             if record.kind == "satellite":
                 node = ExtensionNode(name, self.getAsn())
@@ -51,6 +59,22 @@ class SkyAS(AutonomousSystem):
                 node = self.createRouter(name, routingBackend)
             node.setLabel(SCENE_ID, record.node_id)
             node.setLabel(SCENE_KIND, record.kind)
+            # SEED uses displayName in container names. Keep its stable name and
+            # publish the Scene display text independently for layout clients.
+            node.setLabel("skyseed.display_name", record.name)
+            labels = {}
+            if record.kind == "satellite" and record.orbit is not None:
+                orbit = record.orbit
+                labels = dict(constellation_id=orbit.shell.constellation.group_id, shell_id=orbit.shell.group_id,
+                              orbit_id=orbit.group_id, orbit_slot=slots[record.node_id])
+            elif record.kind == "ground_station":
+                labels = dict(group_id=record.group_id, country_code=record.data.get("country_code"),
+                              country_or_territory=record.data.get("country_or_territory"),
+                              latitude_deg=record.latitude_deg, longitude_deg=record.longitude_deg,
+                              elevation_m=record.elevation_m)
+            for key, value in labels.items():
+                if value is not None:
+                    node.setLabel("skyseed." + key, str(value))
             self._scene_nodes[record.node_id] = node
 
     def getNode(self, scene_id: str) -> Node:

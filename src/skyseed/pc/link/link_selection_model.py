@@ -1,9 +1,14 @@
 """Connection selection contract and the retain-first reference policy."""
-from collections import Counter
-from datetime import datetime
+from collections import Counter, defaultdict
+from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Protocol, Sequence
 
+import numpy as np
+
 from skyseed.scene import Scene
+from ..physical.earth_geometry import ground_up
+from ..physical.link_candidate_model import GeometricCandidateModel, MIN_GROUND_ELEVATION_DEG
+from ..physical.position_model import CircularOrbitPositionModel, SGP4PositionModel
 from .link_values import ConnectionCandidate
 from .ground_allocation import allocate_ground_links
 
@@ -19,16 +24,42 @@ class LinkSelectionModel(Protocol):
     ) -> Sequence[ConnectionCandidate]: ...
 
 
+def _bridge_orbit_pairs(scene):
+    """One plane pair per rank across each neighbouring populated shell."""
+    occupied = {sat.orbit.group_id for sat in scene.get_satellites() if sat.orbit is not None}
+    by_shell = defaultdict(list)
+    by_constellation = defaultdict(list)
+    for group in scene.groups:
+        if group.kind == "orbit" and group.group_id in occupied:
+            by_shell[group.shell.group_id].append(group)
+    for group in scene.groups:
+        if group.group_id in by_shell:
+            by_constellation[group.constellation.group_id].append(group)
+    pairs = set()
+    for shells in by_constellation.values():
+        shells.sort(key=lambda shell: (shell.altitude_m, shell.group_id))
+        for lower, upper in zip(shells, shells[1:]):
+            left, right = (sorted(by_shell[shell.group_id], key=lambda p: (p.raan_deg, p.group_id))
+                           for shell in (lower, upper))
+            count = min(len(left), len(right))
+            for rank in range(count):
+                # Match centres of equal rank intervals when plane counts differ.
+                a = left[(2 * rank + 1) * len(left) // (2 * count)]
+                b = right[(2 * rank + 1) * len(right) // (2 * count)]
+                pairs.add(tuple(sorted((a.group_id, b.group_id))))
+    return pairs
+
+
 class RetainFirstLinkSelectionModel:
     """Retain feasible incumbents, then fill ISL and GS capacity.
 
     Default ISLs require Scene orbit organization: two same-plane slots and
-    two adjacent-plane slots. TLE-only nodes need a custom ISL selection policy.
-    GS defaults retain the old four-links-per-GS engineering baseline; satellite
+    two lateral slots shared by shell bridges and adjacent planes. TLE-only nodes need a custom ISL selection policy.
+    The default ground budget is twelve simultaneous links per site; satellite
     GS capacity is unlimited unless configured. Both limits belong to this model.
     """
     def __init__(self, *, same_plane_limit=2, adjacent_plane_limit=2,
-                 ground_station_limit=4, satellite_ground_limit=None):
+                 ground_station_limit=12, satellite_ground_limit=None):
         for name, value in (("same_plane_limit", same_plane_limit),
                             ("adjacent_plane_limit", adjacent_plane_limit),
                             ("ground_station_limit", ground_station_limit),
@@ -53,6 +84,11 @@ class RetainFirstLinkSelectionModel:
         for group in scene.groups:
             if group.kind == "orbit":
                 shells.setdefault(group.shell.group_id, []).append(group)
+        self._shell_by_satellite = {node.node_id: node.orbit.shell.group_id for node in scene.get_satellites()
+                                   if node.orbit is not None}
+        self._ground_up = {n.node_id: ground_up(n.latitude_deg, n.longitude_deg) for n in scene.get_ground_stations()}
+        self._multiple_shells = len(set(self._shell_by_satellite.values())) > 1
+        self._bridge_pairs = _bridge_orbit_pairs(scene)
         self._adjacent = set()
         for orbits in shells.values():
             orbits.sort(key=lambda orbit: (orbit.raan_deg, orbit.group_id))
@@ -73,7 +109,46 @@ class RetainFirstLinkSelectionModel:
             return "same"
         if frozenset((first.orbit.group_id, second.orbit.group_id)) in self._adjacent:
             return "adjacent"
+        if tuple(sorted((first.orbit.group_id, second.orbit.group_id))) in self._bridge_pairs:
+            return "bridge"
         return None
+
+    def _forecast_ground_links(self, edges, timestamp):
+        """Update elevation scores and identify passes below the service limits in 60 s."""
+        short_contacts = set()
+        physical = self.layer.physical
+        if type(physical.candidate_model) is not GeometricCandidateModel:
+            return short_contacts
+        source = {CircularOrbitPositionModel: "circular-orbit/v1",
+                  SGP4PositionModel: "sgp4-tle/v1"}.get(type(physical.position_model))
+        if source is None:
+            return short_contacts
+        eligible = []
+        ids = set()
+        for i, (ground, sat, _, candidate) in enumerate(edges):
+            node = self._nodes[sat]
+            kind = "circular-orbit/v1" if node.orbit is not None else node.position_source.kind
+            if kind == source and candidate.reports[ground].elevation_deg is not None:
+                eligible.append(i)
+                ids.update((ground, sat))
+        if not eligible:
+            return short_contacts
+        positions = physical.snapshot_at(timestamp + timedelta(seconds=60), sorted(ids))
+        grounds = [edges[i][0] for i in eligible]
+        rays = np.array([positions[edges[i][1]].position_m for i in eligible]) - np.array(
+            [positions[g].position_m for g in grounds])
+        distances = np.linalg.norm(rays, axis=1)
+        sine = np.einsum("ij,ij->i", rays, [self._ground_up[g] for g in grounds]) / distances
+        elevations = np.degrees(np.arcsin(np.clip(sine, -1, 1)))
+        short = elevations < MIN_GROUND_ELEVATION_DEG
+        if physical.candidate_model.max_ground_distance_m is not None:
+            short |= distances > physical.candidate_model.max_ground_distance_m
+        for idx, elevation, ends_soon in zip(eligible, elevations, short, strict=True):
+            g, sat, _, candidate = edges[idx]
+            edges[idx] = (g, sat, float(elevation), candidate)
+            if ends_soon:
+                short_contacts.add((g, sat))
+        return short_contacts
 
     def select_links(self, scene, timestamp, candidates):
         self._prepare(scene)
@@ -88,6 +163,7 @@ class RetainFirstLinkSelectionModel:
         selected = []
         selected_ids = set()
         used = Counter()
+        bridged = set()
 
         def limit(node_id, kind):
             if kind == "same":
@@ -100,25 +176,32 @@ class RetainFirstLinkSelectionModel:
 
         def adopt(candidate):
             kind = kinds[candidate.id]
+            if kind == "bridge":
+                pair = tuple(sorted(self._nodes[node].orbit.group_id for node in candidate.endpoints))
+                if pair in bridged:
+                    return False
+                kind = "adjacent"  # Each bridge consumes one lateral port at each end.
             for node_id in candidate.endpoints:
                 capacity = limit(node_id, kind)
                 if capacity is not None and used[node_id, kind] >= capacity:
                     return False
+            if kinds[candidate.id] == "bridge":
+                bridged.add(pair)
             selected.append(candidate)
             selected_ids.add(candidate.id)
             for node_id in candidate.endpoints:
                 used[node_id, kind] += 1
             return True
 
-        # This uses the generator's adopted selection, not the last trial query.
-        for identity in self.layer.selected_links:
-            if identity in feasible:
+        incumbents = [identity for identity in self.layer.selected_links if identity in feasible]
+        for identity in incumbents:
+            if kinds[identity] == "bridge":
                 adopt(feasible[identity])
 
         distances = {}
         missing = []
         for identity, candidate in feasible.items():
-            if identity in selected_ids or kinds[identity] == "ground":
+            if identity in self.layer.selected_links or kinds[identity] == "ground":
                 continue
             values = [report.distance_m for report in candidate.reports.values()
                       if report.distance_m is not None]
@@ -133,8 +216,16 @@ class RetainFirstLinkSelectionModel:
             for candidate in missing:
                 first, second = candidate.endpoints
                 distances[candidate.id] = dist(snapshot[first].position_m, snapshot[second].position_m)
-        for identity in sorted(distances, key=lambda identity: (distances[identity], identity)):
-            adopt(feasible[identity])
+        ordered = sorted(distances, key=lambda identity: (distances[identity], identity))
+        for identity in ordered:
+            if kinds[identity] == "bridge":
+                adopt(feasible[identity])
+        for identity in incumbents:
+            if kinds[identity] != "bridge":
+                adopt(feasible[identity])
+        for identity in ordered:
+            if kinds[identity] != "bridge":
+                adopt(feasible[identity])
 
         ground_capacity = {}
         satellite_capacity = {}
@@ -161,7 +252,13 @@ class RetainFirstLinkSelectionModel:
             quality = -90 if elevation is None else elevation
             edges.append((ground, satellite, quality, candidate))
         covered = {node for (node, kind), count in used.items() if kind == "ground" and count}
+        ungrounded = {}
+        if self._multiple_shells:
+            grounded = {self._shell_by_satellite[node] for node in covered if node in self._shell_by_satellite}
+            ungrounded = {sat: shell for sat in satellite_capacity
+                          if (shell := self._shell_by_satellite.get(sat)) is not None and shell not in grounded}
+        short_contacts = self._forecast_ground_links(edges, timestamp)
         selected.extend(allocate_ground_links(
-            edges, ground_capacity, satellite_capacity, covered, covered
-        ))
+            edges, ground_capacity, satellite_capacity, covered, covered,
+            ungrounded_shell_by_satellite=ungrounded, short_contacts=short_contacts))
         return tuple(selected)

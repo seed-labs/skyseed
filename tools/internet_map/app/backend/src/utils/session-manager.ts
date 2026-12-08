@@ -61,6 +61,10 @@ export class SessionManager implements LogProducer {
         return this._sessions[fullId] && this._sessions[fullId].stream.writable;
     }
 
+    getExisting(fullId: string): Session | undefined {
+        return this.hasSession(fullId) ? this._sessions[fullId] : undefined;
+    }
+
     /**
      * listen for events.
      * 
@@ -126,15 +130,19 @@ export class SessionManager implements LogProducer {
 
         this._logger.info(`started session for container ${id}.`);
 
-        this._sessions[fullId] = {
-            stream, exec
+        const opened = {stream, exec};
+        this._sessions[fullId] = opened;
+        const forget = () => {
+            if (this._sessions[fullId] === opened) delete this._sessions[fullId];
         };
-
-        if (this._newSessionCallback) {
-            this._newSessionCallback(fullId, this._sessions[fullId]);
-        }
-
-        return this._sessions[fullId];
+        stream.once('close', forget);
+        stream.on('error', error => {
+            this._logger.warn(`session closed for ${fullId}: ${error.message}`);
+            forget();
+            stream.destroy();
+        });
+        if (this._newSessionCallback) this._newSessionCallback(fullId, opened);
+        return opened;
     }
 
     getLoggers(): Logger[] {

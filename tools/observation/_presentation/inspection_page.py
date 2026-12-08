@@ -12,6 +12,7 @@ def write_page(data, output, *, template, data_name, windows=None):
     page = Path(template).read_text(encoding='utf-8')
     # Inline assets keep the exported page usable without a server or CDN.
     replacements = {
+        '/*PLAN_LAYERS*/': (assets / 'plan_layers.js').read_text() if '/*PLAN_LAYERS*/' in page else '',
         '/*PLAN_TIMELINE*/': (assets / 'plan_timeline.js').read_text() if '/*PLAN_TIMELINE*/' in page else '',
         '/*PLAN_WINDOWS*/null': json.dumps(windows).replace('<', '\\u003c'),
         '/*INSPECTION_STYLE*/': (assets / 'inspection.css').read_text(),

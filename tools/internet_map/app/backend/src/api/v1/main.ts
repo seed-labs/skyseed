@@ -14,9 +14,11 @@ const wsDataType = {
 }
 
 const router = express.Router();
-const docker = new dockerode();
+const docker: dockerode = require('../../../skyseed').docker;
 const socketHandler = new SocketHandler(docker);
 const sniffer = new Sniffer(docker);
+const captureSocket = '/run/skyseed/capture.sock';
+const distributedCapture = require('../../../skyseed').distributed && new (require('../../../distributed-capture').DistributedCapture)(captureSocket);
 const controller = new Controller(docker);
 const submitEvent = new SubmitEvent(docker);
 const pluginManager = new PluginManager(docker);
@@ -308,16 +310,18 @@ var visSubscribers: WebSocket[] = [];
 var hostSubscribers: WebSocket[] = [];
 var packetSubscribers: WebSocket[] = [];
 
-router.post('/sniff', express.json(), async function (req, res, next) {
-    currentSnifferFilter = req.body.filter ?? '';
-    sniffer.setListener((nodeId, data) => {
-        let deadSockets: WebSocket[] = [];
+async function setFilter(requestedFilter: string) {
 
+    // The map-wide shortcut omits IPv6 background traffic on idle links.
+    const captureFilter = requestedFilter === 'all' ? 'not ip6' : requestedFilter;
+    const publish = (nodeId: string, data: Buffer | string) => {
+        require('../../../skyseed').packet(nodeId, data);
+        let deadSockets: WebSocket[] = [];
         snifferSubscribers.forEach(socket => {
-            if (currentSnifferFilter !== '') {
+            if (currentSnifferFilter !== '' || distributedCapture?.active) {
                 if (socket.readyState == 1) {
                     socket.send(JSON.stringify({
-                        type: wsDataType.SNIFF_PACKET, source: nodeId, data: data.toString('utf8')
+                        type: wsDataType.SNIFF_PACKET, source: nodeId, data: data.toString()
                     }));
                 }
             }
@@ -328,25 +332,31 @@ router.post('/sniff', express.json(), async function (req, res, next) {
         });
 
         deadSockets.forEach(socket => snifferSubscribers.splice(snifferSubscribers.indexOf(socket), 1));
-    });
+    };
 
-    await sniffer.sniff((await getContainers()).map(c => c.Id), currentSnifferFilter);
-
-    res.json({
-        ok: true,
-        result: {
-            currentFilter: currentSnifferFilter
-        }
-    });
-
-    next();
+    let count: number;
+    if (distributedCapture) {
+        count = await distributedCapture.set(captureFilter, publish);
+    } else {
+        const nodes = (await getContainers()).map(c => c.Id);
+        sniffer.setListener(publish);
+        await sniffer.sniff(nodes, captureFilter);
+        count = captureFilter ? nodes.length : 0;
+    }
+    currentSnifferFilter = requestedFilter;
+    return {currentFilter: requestedFilter, nodes: count};
+}
+require('../../../skyseed').setFilter = setFilter;
+router.post('/sniff', express.json(), async function (req, res) {
+    try { res.json({ok: true, result: await setFilter(req.body.filter ?? '')}); }
+    catch (error) { res.status(503).json({ok: false, result: error.message}); }
 });
 
 router.get('/sniff', function (req, res, next) {
     res.json({
         ok: true,
         result: {
-            currentFilter: currentSnifferFilter
+            currentFilter: distributedCapture && !distributedCapture.active ? '' : currentSnifferFilter
         }
     });
 
@@ -483,7 +493,12 @@ router.post('/packet', express.json(), async function (req, res, next) {
     });
 
     const currentPacketFilter = req.body.filter ?? '';
-    await sniffer.sniff([id], currentPacketFilter);
+    try {
+        await sniffer.sniff([require('../../../skyseed').resolve(id)], currentPacketFilter);
+    } catch (error) {
+        res.status(503).json({ok: false, result: String(error.message || error)});
+        return;
+    }
 
     res.json({
         ok: true,

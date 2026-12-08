@@ -87,9 +87,9 @@ tcpdump -i any -nn
 ```
 
 `tcpdump` 显示当前容器各接口的报文，MPLS 包中可以看到 label；按 Ctrl+C 停止。
-地图的 **Filter** 输入 `not ip6` 并 Submit，经过流量的节点和连线会闪烁，展开 **Log** 查看
-完整节点名和抓包文本。这会保留 IPv4、ARP 和 MPLS，排除 Linux 接口自动产生的 IPv6 背景流量。
-`all` 包含这些背景流量；`icmp`／`tcp` 适合看普通 IP 段，标签封装后的中转段用
+地图的 **Filter** 输入 `all` 并点击 Submit，经过流量的节点和连线会闪烁，展开 **Log** 查看
+完整节点名和抓包文本。此快捷词使用 `not ip6`，保留 IPv4、ARP 和 MPLS，过滤 Linux 接口的 IPv6 背景流量。
+`icmp`／`tcp` 适合看普通 IP 段，标签封装后的中转段用
 `ether proto 0x8847`。当前 `any` 抓包环境不支持 `mpls` 过滤关键字。清空 Filter 后 Submit 停止抓包。
 
 需要留下手动发包的记录时，在 Log 点击 **开始录制 / Record**，进行 ping／nc 操作，

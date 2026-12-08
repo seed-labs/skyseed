@@ -1,4 +1,31 @@
 /* A file:// viewer can load a sibling classic script without a web server. */
+function unpackPlanWindow(page) {
+  if (!page.packed) return page;
+  const nodes = page.nodes.map(n => n.node_id), records = page.catalog;
+  const network = page.packed === 'network';
+  const tables = network && page.tables.map(rules => rules.map(i => records[i]));
+  const exits = network && page.exits.map(([a,b]) => [nodes[a],nodes[b]]);
+  const ruleTables = state => Object.fromEntries(Object.entries(state).map(([node,i]) => [node,tables[i]]));
+  for (const frame of page.frames) {
+    frame.positions = Object.fromEntries(nodes.map((id,i) => [id,frame.positions[i]]));
+    if (network) {
+      frame.base = ruleTables(frame.base);
+      frame.delivery = frame.delivery === null ? frame.base : ruleTables(frame.delivery);
+      frame.links = frame.links.map(i => exits[i]);
+    } else {
+      frame.base = frame.base.map(i => records[i]);
+      frame.execution = frame.base;
+    }
+  }
+  for (const events of Object.values(page.events)) for (const op of events) {
+    if (network) op.rule = records[op.rule];
+    else if (op.configuration !== null) op.configuration = records[op.configuration];
+  }
+  if (!network) page.events.execution = page.events.base;
+  delete page.tables; delete page.catalog; delete page.exits;
+  return page;
+}
+
 function planTimeline(windows, inline) {
   const slider = byId('timeline'), play = byId('play'), select = byId('planWindow');
   const query = new URLSearchParams(location.search);
@@ -32,7 +59,7 @@ function planTimeline(windows, inline) {
         try {
           const bytes = Uint8Array.from(atob(script.plan), c => c.charCodeAt(0));
           const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'));
-          resolve(await new Response(stream).json());
+          resolve(unpackPlanWindow(await new Response(stream).json()));
         } catch (error) { reject(error); }
         finally { script.remove(); }
       };

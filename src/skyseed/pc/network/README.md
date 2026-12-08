@@ -154,14 +154,14 @@ Other endpoint kinds carry model-defined JSON data. Endpoints are separate from
 physical nodes and survive Scene save/load; existing scenes without them remain valid.
 
 Default service assignment selects the highest-elevation satellite above a
-5° minimum at each geographic representative point, or `None`. It makes no
+25° minimum at each geographic representative point, or `None`. It makes no
 capacity reservation or guarantee for every terminal in the region. Coverage
 uses spatial bins separated by horizon scale, followed by exact geometry.
 
 GZ associates each zone with its nearest GS by great-circle distance (default
 one, configurable), then finds minimum-hop paths in each direction. Satellites
 are transit nodes; GSs are endpoints. Directional link availability is preserved.
-Five degrees and one associated GS are adjustable engineering defaults.
+The default service elevation is 25°. The six-shell scale example associates three GSs per zone.
 
 Paths and bindings expand from the destination toward upstream nodes. Here C
 provides egress for destination E; label numbers are illustrative:
@@ -239,7 +239,7 @@ unchanged and support equality comparisons.
 history without model calls. RoutePlan queries apply operations through the
 requested instant; times need not coincide with an update. Ascending queries
 sweep events once. Ordinary link queries also reuse an ascending event cursor.
-GZ reuses reverse searches per destination and per unchanged satellite component.
+GZ caches outward and inward shortest-path trees for each participating GS. If its access links and the satellite links in its attached components are bidirectional, one breadth-first search supplies hop distances for both trees. Each direction breaks ties by node ID in forwarding order. Directed topologies retain separate searches. A tree is reused while its directional access edges and attached satellite components stay unchanged.
 Optional `observer` receives `GZRouteEvaluation`; callers own its retention.
 
 <details>
@@ -290,7 +290,7 @@ half-open intervals. This is not a runtime cutoff or shutdown instruction. Runne
 | [forwarding_rules.py](forwarding_rules.py) | Typed destinations, local matches and logical exits/actions |
 | [route_plan.py](route_plan.py) | Timed operations and independently readable intervals |
 | [service_assignment_model.py](service_assignment_model.py) | Service interface and geographic default |
-| [routing_model.py](routing_model.py) | Routing interface, GZ, reverse trees and local label bindings |
+| [routing_model.py](routing_model.py) | Routing interface, GZ, ground-rooted trees and local label bindings |
 | [route_plan_model.py](route_plan_model.py) | Generator interface and periodic default |
 | [delivery_scheduling_model.py](delivery_scheduling_model.py) | Scheduling interface and optional fixed delays |
 

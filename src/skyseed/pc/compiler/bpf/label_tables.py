@@ -1,7 +1,7 @@
 """The label-first LPM table ABI shared by compiler and TC program.
 
 One immutable inner table contains exact local labels and IPv4 ingress prefixes.
-Runner publishes one shared generation selecting each node's prepared version.
+Runner selects a prepared version independently at each changing node.
 A reader reference protects generation data until the program copies its rule.
 """
 import ipaddress

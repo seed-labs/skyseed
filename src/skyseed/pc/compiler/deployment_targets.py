@@ -17,7 +17,8 @@ class DeploymentTargets:
                  link_address_pool):
         self.directory = Path(deployment_dir)
         with (self.directory / "docker-compose.yml").open() as stream:
-            compose = yaml.safe_load(stream)
+            loader = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+            compose = yaml.load(stream, Loader=loader)
         self.nodes = {}
         existing_networks = []
         for network in compose.get("networks", {}).values():

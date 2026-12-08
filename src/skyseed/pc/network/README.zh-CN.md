@@ -140,13 +140,13 @@ Scene 保存可选 `AccessEndpoint` 定义。`scene.create_zone(...)` 创建代�
 其他端点类型携带由模型解释的 JSON 数据。端点与物理节点分开，不自动部署节点；
 Scene 保存读取会保留端点，已有不含端点的文件仍可读取。
 
-默认服务模型在地域代表点选仰角最高且满足最低 5° 仰角的卫星，无可用卫星则返回 `None`。
+默认服务模型在地域代表点选仰角最高且满足最低 25° 仰角的卫星，无可用卫星则返回 `None`。
 它不做容量预留，也不保证整个区域内所有终端均覆盖。先按地平线尺度分组建立空间索引，
 再精确计算候选几何，避免高轨节点扩大低轨全量扫描。
 
 GZ 按大圆距离关联最近的 GS（默认一座，可配置），在基础连接图中分别计算双向最少跳路径。
 卫星可中转，GS 只作为端点；保留单向可用性，不凭空补齐反向连接。
-5° 和一座 GS 是可调整的工程基线。
+默认最低服务仰角为 25°。六壳规模例子每个 Zone 关联三个 GS。
 
 路径与绑定从目的端向上游展开。下图中 C 为目的 E 提供出口，数字仅作示例：
 
@@ -212,7 +212,7 @@ Compiler 负责解析 C 的链路地址和出接口。IP 规则使用 CIDR 前�
 
 `base_plans_between(start, end)`、`delivery_plans_between(start, end)` 只读历史，不调用模型。
 RoutePlan 查询应用截至所需时刻的操作，无需恰好存在同秒更新。升序查询只遍历一次事件；
-普通链路查询也复用前进游标。GZ 按目的及未改变的卫星连通部分复用反向搜索。
+普通链路查询也复用前进游标。GZ 为有需求的每个 GS 缓存从站出发和到站的两棵最少跳树。如果该站的接入链路和它接入的卫星分量内的星间链路均为双向，一次广度优先搜索即可得到两个方向的跳数。两个方向各自按实际转发顺序取节点标识字典序。涉及单向链路时按方向分别搜索。同方向接入边和相连的卫星分量未变化时可复用该树。
 可选 `observer` 输出 `GZRouteEvaluation`，由调用者决定是否留存。
 
 <details>
@@ -254,7 +254,7 @@ Runner 执行已安排的操作并记录实际时刻，没有新指令时保持�
 | [forwarding_rules.py](forwarding_rules.py) | 类型化目的、局部匹配、有向逻辑出口与动作 |
 | [route_plan.py](route_plan.py) | 定时操作与可独立查询的区间 |
 | [service_assignment_model.py](service_assignment_model.py) | 服务接口及地域默认实现 |
-| [routing_model.py](routing_model.py) | 路由接口、GZ、反向树及局部标签绑定 |
+| [routing_model.py](routing_model.py) | 路由接口、GZ、以 GS 为根的搜索树及局部标签绑定 |
 | [route_plan_model.py](route_plan_model.py) | 生成接口及周期默认实现 |
 | [delivery_scheduling_model.py](delivery_scheduling_model.py) | 交付接口及可选固定延迟 |
 

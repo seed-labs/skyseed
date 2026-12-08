@@ -83,3 +83,5 @@ Prepare the runtime dependencies before starting either deployment.
 
 Repository documentation covers the implemented interfaces and their use. Research
 notes in [research](research/README.md) are supporting material, not the user guide.
+
+[Development changelog](CHANGELOG.md) · [Visualization client API](docs/visualization/README.md)

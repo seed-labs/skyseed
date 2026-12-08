@@ -30,8 +30,8 @@ def test_base_links_feed_gz_while_perturbed_execution_is_empty():
     link.set_perturbation_hook(Outage)
     network = NetworkLayer(link)
     plan = network.generate_plans(start, start + timedelta(seconds=10))[0]
-    assert plan.state_at(start) == {}  # Default Link setup takes five seconds.
-    rules = plan.state_at(start + timedelta(seconds=5))
+    rules = plan.state_at(start)
+    assert rules == plan.state_at(start + timedelta(seconds=5))
     destination = RouteDestination("endpoint", "z")
     node, label, path = "g", None, ["g"]
     for _ in range(5):
@@ -43,7 +43,8 @@ def test_base_links_feed_gz_while_perturbed_execution_is_empty():
         label = rule.outgoing_label
         node = rule.exit.peer
         path.append(node)
-    assert path == ["g", "b", "c", "d"]
+    # At 550 km the satellite ten degrees east is below the 25-degree mask.
+    assert path == ["g", "a", "b", "c", "d"]
     assert network.service_assignments_at(start + timedelta(seconds=5))["z"] == "d"
     assert link.generate_plan(start, plan.end_time).end_links == {}
     assert network.base_plans[0].state_at(start + timedelta(seconds=5)) == rules

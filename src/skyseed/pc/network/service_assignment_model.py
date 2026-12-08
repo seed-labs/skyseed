@@ -1,6 +1,5 @@
 """Service assignment contract and highest-elevation geographic assignment."""
 from itertools import product
-from math import isfinite
 from typing import TYPE_CHECKING, Mapping, Protocol
 
 import numpy as np
@@ -8,6 +7,7 @@ import numpy as np
 from skyseed.scene import Scene
 from ..physical import PhysicalPositionSnapshot
 from ..physical.earth_geometry import WGS84_B_M, earth_visible, ground_ecef, ground_up
+from ..physical.link_candidate_model import MIN_GROUND_ELEVATION_DEG
 
 if TYPE_CHECKING:
     from .network_layer import NetworkLayer
@@ -20,10 +20,7 @@ class ServiceAssignmentModel(Protocol):
 
 
 class HighestElevationServiceAssignmentModel:
-    def __init__(self, *, min_elevation_deg=5.0):
-        if not isfinite(min_elevation_deg) or not 0 <= min_elevation_deg <= 90:
-            raise ValueError("service elevation must lie between 0 and 90 degrees")
-        self.min_elevation_deg = min_elevation_deg
+    def __init__(self):
         self._scene = None
 
     def assign_service(self, scene, snapshot):
@@ -72,7 +69,7 @@ class HighestElevationServiceAssignmentModel:
             rows, delta, distance = rows[near], delta[near], distance[near]
             sine = np.clip(delta @ up / distance, -1, 1)
             elevations = np.degrees(np.arcsin(sine))
-            eligible = (elevations >= self.min_elevation_deg) & earth_visible(point, positions[rows])
+            eligible = (elevations >= MIN_GROUND_ELEVATION_DEG) & earth_visible(point, positions[rows])
             choices = np.flatnonzero(eligible)
             if len(choices):
                 best = min(choices, key=lambda index: (-elevations[index], identities[rows[index]]))

@@ -53,6 +53,7 @@ class PlanCompiler:
     def _compile(self, plan):
         nodes, links, destinations = {}, {}, {}
         match_owners = {}
+        netem_by_port = {}
 
         def use_node(identity):
             nodes[identity] = self._targets.node(identity)
@@ -72,6 +73,8 @@ class PlanCompiler:
                 # Unbind/drop before deleting veth; rules are retained by Runner.
                 instructions.append(BackendInstruction("link.unbind", None, {"resource": resource}))
                 instructions.append(BackendInstruction("veth.delete", None, target))
+                for endpoint in target["endpoints"]:
+                    netem_by_port.pop(endpoint["port"], None)
             else:
                 if kind == "establish":
                     instructions.append(BackendInstruction("veth.create", None, target))
@@ -89,6 +92,10 @@ class PlanCompiler:
                                   "delay_us": 0 if properties is None else round(properties.delay_s * 1_000_000),
                                   "rate_bps": None if drop else max(1, round(properties.bandwidth_bps)),
                                   "loss_percent": 100.0 if drop else properties.packet_loss_ppm / 10_000}
+                    port = endpoint["port"]
+                    if kind == "update" and netem_by_port.get(port) == parameters:
+                        continue
+                    netem_by_port[port] = parameters
                     instructions.append(BackendInstruction("netem.replace", endpoint["node_id"],
                                                            parameters, (resource,)))
                 if kind == "establish":
@@ -140,8 +147,9 @@ class PlanCompiler:
             stream = "link"
             initial = tuple(compile_link(plan.start_time, "establish", identity, configuration)
                             for identity, configuration in plan.initial_links.items())
-            operations = tuple(compile_link(op.timestamp, op.kind, op.link_id, op.configuration)
-                               for op in plan.operations)
+            compiled = (compile_link(op.timestamp, op.kind, op.link_id, op.configuration)
+                        for op in plan.operations)
+            operations = tuple(op for op in compiled if op.instructions)
             context = ()
         else:
             stream = "route"
@@ -161,8 +169,8 @@ class PlanCompiler:
                                          for (kind, identity), prefix in destinations.items())}
         if self.forwarding_backend == "bpf":
             targets["bpf_program"] = {"abi": ABI, "source": "skyseed.pc.compiler.bpf/label_forwarding.bpf.c",
-                                      "publication": "shared-generation",
-                                      "shared_maps": ("active_generation", "generation_readers"),
+                                      "publication": "node-local-generation",
+                                      "shared_maps": (),
                                       "pipeline": pipeline(), "local_ingress": "dedicated-veth",
                                       "wire": "ethernet-mpls-single-label-ipv4", "overhead_bytes": 4}
         return PhysicalPlan(plan.start_time, plan.end_time, stream, self.forwarding_backend,

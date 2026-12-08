@@ -1154,7 +1154,7 @@ export class MapUi {
             return;
         }
 
-        if (this._flashingNodes.size != 0) {
+        if (this._flashingNodes.size != 0 || !this._flashQueue.size) {
             // some nodes still flashing; wait for next time
             return;
         }
@@ -1460,14 +1460,13 @@ export class MapUi {
         this._filterInputValue.value = await this._datasource.getSniffFilter();
 
         this._logPrinter = window.setInterval(() => {
-            let scroll = false;
+            if (!this._logQueue.length) return;
+            const rows = document.createDocumentFragment();
+            for (const row of this._logQueue) rows.appendChild(row);
+            this._logQueue.length = 0;
+            this._logBody.appendChild(rows);
 
-            while (this._logQueue.length > 0) {
-                scroll = true;
-                this._logBody.appendChild(this._logQueue.shift()!);
-            }
-
-            if (scroll && this._logAutoscroll.value && !this._logDisable.value) {
+            if (this._logAutoscroll.value && !this._logDisable.value) {
                 this._logView.scrollTop = this._logView.scrollHeight;
             }
         }, this._intervalDefault);

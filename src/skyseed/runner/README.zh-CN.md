@@ -30,7 +30,7 @@ flowchart LR
     Runner -->|分小单元请求| Helper[常驻特权执行进程]
     Helper --> NL[长期 namespace / netlink 资源]
     Helper --> Versions[独立准备的节点表版本]
-    Versions --> Publish[共享 generation 发布]
+    Versions --> Publish[切换已变化节点]
     Runner --> Journal[异步执行日志]
     Journal --> Store[共享 etcd Store]
 ```
@@ -91,7 +91,9 @@ Store 独立于 Runner，供执行、测量及模型程序跨进程共享数据�
 flowchart LR
     U[Deployment.up] --> P[Runner.prepare]
     P --> R[Runner.run]
-    R --> C[Runner.close]
+    R --> W[Waiting]
+    W --> R
+    W --> C[Runner.close]
     C --> D[Deployment.down]
 ```
 
@@ -100,7 +102,10 @@ flowchart LR
 | `Deployment.up()` | 按 SEED 的 Compose 产物启动容器 |
 | `Runner.prepare()` | 核对容器身份，启动执行进程，恢复初始链路和规则 |
 | `Runner.run()` | 建立唯一 monotonic 原点，执行到计划区间与 Delivery 尾部结束；网络保留最终状态 |
+| `Deployment.ready_batches()` | 依次提供已启动服务的容器清单。默认部署一次交付，分批部署可在其他批次启动时注册节点、创建两端已就绪的链路并准备本地路由 |
+| `Runner.run(successor_plans)` | 接续上一个已完成区间。等待期间可进容器查看末态并实际通信。相邻两次调用分别记录单调时钟起点，空闲墙钟时间不推进模拟时间 |
 | `Runner.stop()` | 请求在当前后端调用完成后停止调度；不等待尚未执行的未来指令，随后由 close 释放资源。记录 stopped，不冒充 drained |
+| `Runner.prepare_replay(plans)` | 在上一轮排空后接收重放计划。计划在边界提供末态到起点的差分。Runner 先恢复起始链路和转发表，记录 `replay_ready`，调用方确认 UT 等观察者也就绪后再调用 `run()` 开钟。 |
 | `Runner.close()` | 等待记录写完，释放本 Runner 的接口、路由、程序及描述符 |
 | `Deployment.down()` | 停止部署的容器 |
 
@@ -110,6 +115,14 @@ Python 的 `with` 在进入时准备资源，正常或异常退出时清理。�
 初始准备读取同起点的全部批次，并保留首个更晚批次作前瞻。运行时由维护线程读取后继材料，
 表准备和回收分小单元推进：一个节点准备迟到，其他就绪节点仍可发布。
 同一节点的更新保持顺序，链路工作按自身依赖推进。
+BPF 正式运行时，有序链路线程和路由调度线程经两条连接进入同一个 helper。某个 veth 请求等待内核返回期间，同一节点也能预写和采用 BPF 路由。各节点的路由版本保持顺序。节点注册、同一 rtnetlink socket 的请求和应答、初始准备、排空和关闭按依赖同步。Linux 原生路由模式仍按接口依赖顺序操作。连续的 netem 更新每批最多八条，返回预算 5 毫秒，每条单独确认。
+
+BPF 同一时刻连续撤销的链路可以从共同节点一侧成组删除。helper 给到期接口临时标组，核对组内成员，解除两端绑定后一次删除最多 32 对接口，每条链路均记录该组的内核完成回执。遇到建链或属性更新就结束这一段拆链。
+
+创建 veth 后按编译顺序紧跟两端配置时，Runner 把两端各自的计划 MAC、MTU 写入创建请求。随后依计划设置 IPv4、地址、邻居、整形并启用端口。单独发送或改变顺序的配置指令仍在各自执行时设置属性。
+预写表会记住各个待同步键在该表中的旧值，轮到复用时跳过值相同的写入和已不存在的键删除。
+转发选中尚未绑定接口的逻辑端口时丢弃
+该包，链路启用并绑定接口后，后续报文即可从该端口发出。
 
 <details>
 <summary>批次顺序、材料迟到与准备窗口（展开）</summary>
@@ -123,8 +136,7 @@ Python 的 `with` 在进入时准备资源，正常或异常退出时清理。�
 
 调度器逐批读取，前瞻准备 30 秒的工作；单批可以包含更长尾部。
 每节点最多持有两版尚未采用的准备中／已准备表，一个慢节点不会阻塞其他节点的输入。
-节点规则状态用于准备下一版完整表；
-没有更新的节点跨 generation 复用表。内核支持时批量写 map，不支持的 map 类型
+节点保存当前规则，回收旧表后只补写该表错过的键。无变化节点保持原表，发布不向它们写入。内核支持时批量写 map，不支持的 map 类型
 使用逐项写入；两种方式都在有界单元之间让出执行通道。
 
 </details>
@@ -134,8 +146,8 @@ Python 的 `with` 在进入时准备资源，正常或异常退出时清理。�
 | | MPLS-like BPF（默认） | 普通 IPv4/Linux |
 |---|---|---|
 | 转发 | 入口 IP 前缀；中转节点局部标签；push/swap/pop | 内核前缀路由 |
-| 准备 | 独立节点表及共享 generation 绑定 | 稳定请求字段 |
-| 生效 | 一次共享 generation 写入选择已就绪节点 | netlink 逐步写入 |
+| 准备 | 预写有变化节点的本地版本 | 稳定请求字段 |
+| 生效 | 逐个切换有变化节点的选择器 | netlink 逐步写入 |
 | 断链 | 逻辑端口未绑定，直接丢弃 | 保留路由意图，安装 blackhole |
 | 恢复 | 重新绑定同一逻辑端口 | 重新落实仍有效的路由意图 |
 
@@ -171,7 +183,7 @@ output/execution.jsonl 为追加执行日志，helper.log 保存内核／verifie
 执行滞后等于 activated 减去 origin + (scheduled - start_time)。
 scheduled 已含 Delivery 调度延迟，不能再计一次；clock 之前的初始准备不属于
 运行滞后。链路和 Linux 多命令操作以整体完成作为生效点；
-BPF 记录 generation 写入的实际时刻，后续地址清理另计完成时间。
+BPF 记录本批最后一个节点选择器的实际切换时刻，后续地址清理另计完成时间。
 
 Store 将 Runner 记录放在 runner/events/；实验通过 put_user()/get_user()
 使用 user/ 子树。订阅支持从已知 revision 开始：
@@ -189,3 +201,8 @@ Store 使用 [etcd v3 JSON gateway](https://etcd.io/docs/v3.6/dev-guide/api_grpc
 
 测试按 tests/unit/runner、tests/live/runner 和 tests/live/store
 组织。现场测试需显式指定缓存节点镜像和 etcd 可执行文件，普通收集会跳过现场测试。
+
+部署可通过 `local_endpoints(edge)` 指明本机拥有的端点，单机默认拥有两端。
+六壳例子使用固定归属投影已编译的计划，跨 VM 端点保留全局地址、逻辑端口和对端 MAC，
+在本机以真实 veth 接入专用 VLAN，BPF 绑定本机 ifindex。准备结束后，
+`Runner.run(origin=...)` 可接受本机单调时钟上的统一起跑时刻。

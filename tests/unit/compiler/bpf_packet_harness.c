@@ -8,8 +8,8 @@ static unsigned char *frame;
 static int frame_length;
 static int bound;
 static struct match_key expected;
-static __u32 published;
-static __u64 readers[3];
+static __u32 published[2];
+static __u64 readers[2][3];
 static __u32 versions[2][3];
 static struct rule_value rules[2][3];
 static int table_markers[2][3];
@@ -23,20 +23,20 @@ static struct port_binding binding = { .ifindex = 77, .source_mac = {2,1,2,3,4,5
 static void *lookup_mock(void *map, const void *key)
 {
     if (map == &active_generation)
-        return &published;
+        return &published[node];
     if (map == &generation_readers) {
         __u32 generation = *(__u32 *)key;
         if (publication_race == 1) {
-            published = 2;
+            published[node] = 2;
             publication_race = 0;
         }
-        return generation > 0 && generation < 3 ? &readers[generation] : 0;
+        return generation > 0 && generation < 3 ? &readers[node][generation] : 0;
     }
     if (map == &node_versions) {
         __u32 generation = *(__u32 *)key;
-        protected_read = readers[generation] == 1;
+        protected_read = readers[node][generation] == 1;
         if (publication_race == 2) {
-            published = 2;
+            published[node] = 2;
             publication_race = 0;
         }
         return &versions[node][generation];
@@ -92,7 +92,7 @@ static int execute_packet(unsigned char *packet, int *length)
     struct __sk_buff skb = {};
     int result = decide(&skb);
     if (publication_race == 3) {
-        published = 2;
+        published[node] = 2;
         publication_race = 0;
     }
     if (result == TC_ACT_UNSPEC && needs_push(&skb)) {
@@ -116,8 +116,8 @@ int run_packet(unsigned char *packet, int *length, const void *key_bytes, const 
 {
     memcpy(&expected, key_bytes, sizeof(expected));
     memcpy(&rules[0][1], value_bytes, sizeof(struct rule_value));
-    published = 1;
     node = 0;
+    published[node] = 1;
     versions[0][1] = 1;
     memset(readers, 0, sizeof(readers));
     bound = available;
@@ -136,14 +136,14 @@ void prepare_generations(const void *key_bytes, const void *old_rule,
     versions[0][1] = 1;
     versions[0][2] = 2;
     versions[1][1] = 1;
-    versions[1][2] = 1;
-    published = 1;
+    versions[1][2] = 0;
+    published[0] = published[1] = 1;
     bound = 1;
     publication_race = 0;
     memset(readers, 0, sizeof(readers));
 }
 
-void publish_generation(int generation) { published = generation; }
+void publish_generation(int generation) { published[0] = generation; }
 void remove_node_version(int node_id, int generation) { versions[node_id][generation] = 0; }
 
 int run_generation_packet(unsigned char *packet, int *length, int node_id, int race)
@@ -155,4 +155,4 @@ int run_generation_packet(unsigned char *packet, int *length, int node_id, int r
 
 int last_version(void) { return selected_version; }
 int read_was_protected(void) { return protected_read; }
-unsigned long long remaining_readers(void) { return readers[1] + readers[2]; }
+unsigned long long remaining_readers(void) { return readers[node][1] + readers[node][2]; }

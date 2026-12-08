@@ -6,6 +6,7 @@
 |---|---|---|
 | [starlink/shells.yaml](starlink/shells.yaml) | Five compact circular-shell parameter presets | [S4 Scene construction](../examples/s4_handover/scene.py) |
 | [starlink/ground_stations.yaml](starlink/ground_stations.yaml) | 355 individually located GS sites | Examples select sites before construction |
+| [scale-sites-2026-11-30.json](starlink/gateway-capacity/scale-sites-2026-11-30.json) | 205 gateway sites in 33 countries or territories, with source and status per record | Two-shell Gen1 example |
 | [global_zones.yaml](global_zones.yaml) | Explicit 732-zone reference layout | Optional authored input; `Scene.create_default_zones()` generates the same partition directly |
 
 ## S1–S5 parameters

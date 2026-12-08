@@ -76,3 +76,5 @@ python -m pip install --no-deps --no-build-isolation --editable . --editable ./t
 启动部署前先准备运行依赖。
 
 仓库文档说明已实现的接口与用法。[research](research/README.md) 保存研究参考，不作为使用指南。
+
+[开发版本更新记录](CHANGELOG.md) · [可视化客户端接入](docs/visualization/README.zh-CN.md)

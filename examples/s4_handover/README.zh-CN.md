@@ -105,3 +105,7 @@ output/
 ```
 
 固定配置、包的标签路径、干扰原理及手动观察见 [实验说明](experiment/README.zh-CN.md)。
+
+## 本版的演示窗口
+
+杭州 UT、GS 和轨道历元沿用原例。25° 最低仰角下，原十分钟内杭州 Zone 无服务星。当前演示从 2015-01-01 00:44:30 UTC 开始，十分钟内计划换星六次。换成 S5 或移动 UT 后，用自己生成的 `output/build.json` 与 `output/observations/handover-times.md` 核对服务窗口。改动依据和扰动兼容性见[更新记录](../../CHANGELOG.md)。

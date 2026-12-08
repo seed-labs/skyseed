@@ -1,5 +1,6 @@
 from datetime import datetime, timedelta, timezone
 import struct
+from dataclasses import replace
 
 import pytest
 import yaml
@@ -31,6 +32,23 @@ def connection(*, reverse=True, rate=1_000_000):
 def route(action="push", *, incoming=None, outgoing=30):
     return ForwardingRule(RouteDestination("endpoint", "zone"), action,
                           LogicalExit(("a", "b"), "a"), incoming, outgoing)
+
+
+@pytest.mark.parametrize("backend", ["bpf", "linux"])
+def test_quantized_shaping_follows_each_live_port_across_updates_and_recreation(deployment, backend):
+    old = connection()
+    rounded = replace(old, properties=replace(old.properties, delay_s=.0040001))
+    changed = replace(rounded, reverse_properties=replace(old.reverse_properties, bandwidth_bps=4_000_000))
+    sequence = [(1, "update", rounded), (2, "update", changed), (3, "withdraw", None),
+                (4, "establish", changed), (5, "update", changed)]
+    plan = LinkPlan(at(0), at(6), {old.id: old},
+                    tuple(LinkOperation(at(t), kind, old.id, value) for t, kind, value in sequence))
+    physical, = PlanCompiler(deployment, forwarding_backend=backend).compile_plans(link_plans=[plan])
+    assert [(op.timestamp, op.kind) for op in physical.operations] == [
+        (at(2), "update"), (at(3), "withdraw"), (at(4), "establish")]
+    assert [i.node_id for i in physical.operations[0].instructions] == ["b"]
+    for setup in (physical.initial_operations[0], physical.operations[-1]):
+        assert [i.node_id for i in setup.instructions if i.opcode == "netem.replace"] == ["a", "b"]
 
 
 def test_independent_streams_keep_asymmetric_shaping_time_and_dependencies(deployment):
@@ -92,8 +110,8 @@ def test_local_labels_use_one_canonical_table_abi_and_linux_rejects_them(deploym
     assert struct.unpack("<III", bytes.fromhex(material["value_hex_le"])) == (2, 1, 30)
     assert material["unavailable"] == "drop"
     program = physical.targets["bpf_program"]
-    assert program["publication"] == "shared-generation"
-    assert program["shared_maps"] == ("active_generation", "generation_readers")
+    assert program["publication"] == "node-local-generation"
+    assert program["shared_maps"] == ()
     with pytest.raises(ValueError, match="IP rules"):
         tuple(PlanCompiler(deployment, forwarding_backend="linux").compile_plans(route_plans=[logical]))
     prefix_key, _ = encode_rule(("prefix", "192.0.2.0/24"), "deliver", byteorder="big")

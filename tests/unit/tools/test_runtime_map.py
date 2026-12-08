@@ -26,5 +26,6 @@ def test_map_javascript():
     node = os.environ.get("SKYSEED_TEST_NODE") or shutil.which("node")
     if not node:
         pytest.skip("Node.js is needed for packet text mapping")
-    for name in ("test_internet_map_packets.mjs", "test_internet_map_receipts.cjs", "test_internet_map_interaction.mjs"):
+    for name in ("test_internet_map_packets.mjs", "test_internet_map_receipts.cjs", "test_internet_map_interaction.mjs",
+                 "test_internet_map_capture.cjs"):
         subprocess.run([node, str(Path(__file__).with_name(name))], check=True)

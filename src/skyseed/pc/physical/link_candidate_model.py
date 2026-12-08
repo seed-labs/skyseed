@@ -10,6 +10,9 @@ from .physical_results import LinkCandidate, PhysicalPositionSnapshot
 from .earth_geometry import WGS84_B_M, LIGHT_SPEED_M_S, earth_visible, ground_up
 
 
+MIN_GROUND_ELEVATION_DEG = 25.0
+
+
 class NodeLinkCandidateModel(Protocol):
     """Return one node's communication opportunities within a position snapshot."""
 
@@ -43,14 +46,13 @@ class _SpatialGrid:
 class GeometricCandidateModel:
     """WGS84 visibility, range, ground elevation and one-way light time.
 
-    Defaults are configurable engineering baselines, not hardware guarantees.
+    The default model admits ground links at elevations of 25 degrees or higher.
     No terminal allocation, bandwidth or random loss is assigned here.
     """
     def __init__(
         self,
         *,
         max_isl_distance_m=6_000_000.0,
-        min_ground_elevation_deg=5.0,
         max_ground_distance_m=None,
     ):
         for name, value in (
@@ -61,10 +63,7 @@ class GeometricCandidateModel:
                 raise ValueError(f"{name} must be positive and finite")
         if max_isl_distance_m is None:
             raise ValueError("max_isl_distance_m is required")
-        if not isfinite(min_ground_elevation_deg) or not 0 <= min_ground_elevation_deg <= 90:
-            raise ValueError("min_ground_elevation_deg must be between 0 and 90")
         self.max_isl_distance_m = max_isl_distance_m
-        self.min_ground_elevation_deg = min_ground_elevation_deg
         self.max_ground_distance_m = max_ground_distance_m
         self._snapshot = None
 
@@ -156,7 +155,7 @@ class GeometricCandidateModel:
                 / distance[ground_pairs]
             )
             elevation[ground_pairs] = np.degrees(np.arcsin(np.clip(sine, -1, 1)))
-            visible[ground_pairs] &= elevation[ground_pairs] >= self.min_ground_elevation_deg
+            visible[ground_pairs] &= elevation[ground_pairs] >= MIN_GROUND_ELEVATION_DEG
         # Preserve snapshot ordering for reproducible reports, not grid order.
         selected = sorted(np.flatnonzero(visible), key=lambda index: peers[index])
         candidates = []

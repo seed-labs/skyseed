@@ -68,3 +68,25 @@ def test_s4_example_keeps_nodes_groups_endpoints_and_metadata(tmp_path):
     assert restored.groups == scene.groups
     assert restored.endpoints == scene.endpoints
     assert restored.data == scene.data
+
+
+def test_multishell_deployment_labels_keep_original_slot_and_gateway_country():
+    from examples.gen1_multishell.scene import build_scene as multishell_scene
+    from skyseed.emulator import SkyAS
+    scene = multishell_scene()
+    assert [s.group_id for s in scene.get_shells()] == ["S4", "S5"]
+    satellites = scene.get_satellites()
+    gateways = scene.get_ground_stations()
+    assert (len(satellites), len(gateways)) == (520, 205)
+    assert len({gs.data["country_code"] for gs in gateways}) == 33
+    sat, gs = satellites[-1], gateways[0]
+    system = SkyAS(150)
+    system.loadScene(scene, node_ids=[sat.node_id, gs.node_id])
+    labels = system.getNode(sat.node_id).getLabel()
+    assert labels["skyseed.constellation_id"] == "Starlink-Gen1"
+    assert labels["skyseed.display_name"] == sat.name
+    assert system.getNode(sat.node_id).getDisplayName() is None
+    assert labels["skyseed.shell_id"] == "S5"
+    assert labels["skyseed.orbit_id"] == sat.orbit.group_id
+    assert labels["skyseed.orbit_slot"] == "43"
+    assert system.getNode(gs.node_id).getLabel()["skyseed.country_code"] == gs.data["country_code"]

@@ -1,4 +1,5 @@
 const fs = require('node:fs');
+const path = require('node:path');
 const readline = require('node:readline');
 const {Readable} = require('node:stream');
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
@@ -14,7 +15,7 @@ async function post(endpoint, method, body) {
     return response;
 }
 
-async function followStore(store, apply, status) {
+async function followStore(store, apply, status, ready = () => {}) {
     const prefix = store.prefix;
     const end = Buffer.from(prefix);
     end[end.length - 1]++;
@@ -52,6 +53,8 @@ async function followStore(store, apply, status) {
                     consume(page.kvs || []);
                 } while (page.more);
                 revision = Number(page.header.revision) + 1;
+                status(null);
+                ready();
             }
             const response = await post(store.endpoint, 'watch', {create_request: {
                 key: encode(prefix), range_end, start_revision: String(revision),
@@ -81,14 +84,28 @@ async function followStore(store, apply, status) {
     }
 }
 
-async function followFile(file, apply, status) {
-    const fd = await fs.promises.open(file, 'r');
+async function followFile(file, apply, status, ready = () => {}) {
+    const initial = path.join(path.dirname(file), 'execution-initial.jsonl');
+    let fd = await fs.promises.open(path.basename(file) === "execution.jsonl" && fs.existsSync(initial) ? initial : file, 'r');
+    let inode = (await fd.stat()).ino;
     let offset = 0, partial = '';
     const buffer = Buffer.alloc(256 * 1024);
     try {
         for (;;) {
             const {bytesRead} = await fd.read(buffer, 0, buffer.length, offset);
-            if (!bytesRead) { await sleep(200); continue; }
+            if (!bytesRead) {
+                if ((await fs.promises.stat(file)).ino !== inode) {
+                    if (partial) throw new JournalError('Incomplete rotated Runner receipt');
+                    await fd.close();
+                    fd = await fs.promises.open(file, 'r');
+                    inode = (await fd.stat()).ino;
+                    offset = 0;
+                } else {
+                    if (ready) { ready(); ready = null; }
+                    await sleep(200);
+                }
+                continue;
+            }
             offset += bytesRead;
             const lines = (partial + buffer.toString('utf8', 0, bytesRead)).split('\n');
             partial = lines.pop();

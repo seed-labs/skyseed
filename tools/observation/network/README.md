@@ -11,6 +11,7 @@ both RoutePlan files, the base LinkPlan and drawing context. Open the exported
 | Select GS, Zone and direction | Keep the logical pair fixed while tracking service and backbone paths through time |
 | Planning scope / View associated GS path | Explain pairs outside the recorded GS associations; switch GS only when clicked |
 | Zone / service / link / both path layers | Overlay them together; Focus isolates the selected path and inspected object |
+| Shells, zoom and point size | Filter the drawing by Scene shell. The route lists its shell crossings and the hop buttons identify each satellite’s shell. The query still traces the full route through hidden shells. |
 | Click a node, Zone marker or boundary | Inspect details without changing the pair; nodes show all managed rules in the selected branch |
 | Use in query | Explicitly use the inspected GS or Zone as a query endpoint |
 | Path-node buttons | Inspect that hop's complete rule table |

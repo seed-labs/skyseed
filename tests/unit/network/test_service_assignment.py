@@ -1,3 +1,5 @@
+import pytest
+
 from skyseed import Scene
 from skyseed.scene import ScenePositionSource
 from skyseed.pc.physical import NodeState, PhysicalPositionSnapshot
@@ -56,7 +58,8 @@ def test_custom_assignment_can_follow_actual_access_and_query_ground_position(ep
     assert network.service_assignments_at(epoch) == {"z": "a"}
 
 
-def test_low_elevation_service_is_not_lost_by_ellipsoid_horizon_filter(epoch):
+@pytest.mark.parametrize(("angle", "expected"), [(0.01, "s"), (24.9, None), (25.1, "s")])
+def test_midlatitude_horizon_and_default_elevation_mask(epoch, monkeypatch, angle, expected):
     from math import cos, radians, sin, sqrt
     from skyseed.pc.physical.earth_geometry import ground_ecef
 
@@ -66,11 +69,14 @@ def test_low_elevation_service_is_not_lost_by_ellipsoid_horizon_filter(epoch):
     point = ground_ecef(45, 0, 0)
     up = (1 / sqrt(2), 0, 1 / sqrt(2))
     north = (-1 / sqrt(2), 0, 1 / sqrt(2))
-    elevation = radians(0.01)
+    elevation = radians(angle)
+    if angle == 0.01:
+        # Isolate the horizon prefilter with a nearly tangent sightline.
+        monkeypatch.setattr(service_module, "MIN_GROUND_ELEVATION_DEG", 0)
     # An outward ray above the local tangent plane cannot cross the ellipsoid.
     position = tuple(point[axis] + 4_000_000 * (
         cos(elevation) * north[axis] + sin(elevation) * up[axis]
     ) for axis in range(3))
     snapshot = PhysicalPositionSnapshot(scene, epoch, {"s": NodeState(position)})
-    model = HighestElevationServiceAssignmentModel(min_elevation_deg=0)
-    assert model.assign_service(scene, snapshot) == {"z": "s"}
+    model = HighestElevationServiceAssignmentModel()
+    assert model.assign_service(scene, snapshot) == {"z": expected}

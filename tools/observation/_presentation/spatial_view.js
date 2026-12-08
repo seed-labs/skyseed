@@ -24,6 +24,7 @@ class InspectionGlobe {
     this.links = [];
     this.outlines = [];
     this.geographic = true;
+    this.zoom = 1;
     this.hits = [];
     let drag = null;
     canvas.onpointerdown = event => {
@@ -61,7 +62,7 @@ class InspectionGlobe {
     canvas.onpointercancel = () => drag = null;
     window.addEventListener('resize', () => this.draw());
   }
-  reset() { this.yaw = -116 * Math.PI / 180; this.tilt = 25 * Math.PI / 180; this.draw(); }
+  reset() { this.yaw = -116 * Math.PI / 180; this.tilt = 25 * Math.PI / 180; this.zoom = 1; this.draw(); }
   set(points, links = [], {outlines = [], geographic = true} = {}) {
     this.points = points; this.links = links;
     this.outlines = outlines; this.geographic = geographic;
@@ -98,7 +99,7 @@ class InspectionGlobe {
   draw() {
     const c = this.ctx, canvas = this.canvas, ratio = window.devicePixelRatio || 1;
     this.width = canvas.clientWidth; this.height = canvas.clientHeight;
-    this.scale = Math.min(this.width, this.height) * .43 / (this.extent || earthRadius * 1.16);
+    this.scale = Math.min(this.width, this.height) * .43 * this.zoom / (this.extent || earthRadius * 1.16);
     const radius = earthRadius * this.scale;
     canvas.width = Math.round(this.width * ratio); canvas.height = Math.round(this.height * ratio);
     c.setTransform(ratio, 0, 0, ratio, 0, 0);
@@ -118,7 +119,15 @@ class InspectionGlobe {
     this.segments = [];
     for (const outline of this.outlines) this.path(outline.points, outline.color, outline.width, outline.feature);
     for (const link of this.links) {
-      // Display clipping samples only; these do not represent simulated states.
+      const a = this.project(link.a), b = this.project(link.b);
+      // Orthographic projection preserves straight segments on the near hemisphere.
+      if (a[2] >= 0 && b[2] >= 0) {
+        this.line(a,b,link.color,link.width);
+        if (link.feature) this.segments.push({points:[a,b],feature:link.feature});
+        continue;
+      }
+      // The obscured half-disk is convex, so the whole chord is hidden.
+      if (!this.visible(a) && !this.visible(b)) continue;
       const samples = Array.from({length:13}, (_, i) => link.a.map((v, j) => v + (link.b[j]-v)*i/12));
       this.path(samples, link.color, link.width, link.feature);
     }

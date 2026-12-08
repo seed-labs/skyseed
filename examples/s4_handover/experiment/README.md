@@ -27,7 +27,7 @@ The geographic GS sample keeps the experiment at 32 stations.
 ## Access and handover
 
 The UT's location selects its Zone. Service selection uses that Zone's centre
-(33.75°N, 117°E): highest satellite elevation of at least 5°.
+(33.75°N, 117°E): highest satellite elevation of at least 25°.
 GS access also needs visibility, link selection and completed setup.
 The nearest three GS are selected by spherical distance from the Zone centre. Applications choose which GS address to use.
 

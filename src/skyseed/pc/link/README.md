@@ -168,23 +168,17 @@ unchanging; effective property data should support equality comparisons.
 
 ## Default policy and timing
 
-Retain physically feasible selected pairs, including pending setups, before
-allocating new slots. ISLs use two same-orbit and two adjacent-plane slots per
-satellite; planes are ordered by RAAN within each shell, including wraparound.
-New pairs are considered by distance. Standalone TLE/trajectory inputs have no
-Scene orbit organization: this policy can select their GS links, but their ISLs
-need a policy that defines their neighbor relationships.
+Pending setups reserve their slots. Each satellite has two same-orbit and two lateral slots. Within a shell the lateral slots connect adjacent planes in cyclic RAAN order. Across adjacent populated shells of the same constellation (ordered by altitude, then ID), match planes by their RAAN ranks at the centres of equal rank intervals. Each paired set of planes can maintain one bridge. Feasible incumbent bridges have first claim, then the nearest new bridge gets a lateral slot at each end, followed by other feasible incumbents and new same-shell links. TLE-only satellites can use ground links. Their ISL organization requires a custom policy.
 
 GS allocation reserves incumbents, then maximizes newly covered GSs, newly
-involved satellites, connection count, and elevation, in that order. A sparse
-min-cost flow solves the remaining competition. There is no GS×satellite table
+involved satellites, and connection count. A multi-shell scene then maximizes the number of previously ungrounded shells receiving their first link across the whole network. At equal coverage and fill, the stock geometric and orbital models minimize new connections predicted to fall below the elevation limit or outside the ground range in 60 seconds. Summed predicted elevation breaks ties. Current bidirectional visibility determines eligibility, so a short contact can still fill an available slot. Custom reports and position models keep their reported elevation preference. If the ordinary assignment already covers every eligible shell it is retained; otherwise a joint flow applies the one-time rewards. Disconnected candidate groups can solve their sparse min-cost flows independently. If multiple edge selections tie in a component, the allocator uses the original joint solve to preserve its tie choice. There is no GS×satellite table
 or contact prediction in this default policy.
 
 | Setting | Default and owner |
 |---|---|
 | ISL / GS bandwidth | 1 Gbit/s / 500 Mbit/s, `LinkLayer` |
 | Additional random loss | Zero in base properties |
-| GS / satellite GS capacity | 4 / no additional cap, selection model; configurable |
+| GS / satellite GS capacity | 12 / no additional cap, selection model; configurable |
 | Evaluation interval | 5 seconds, periodic model |
 | ISL / GS setup | 5 / 5 seconds, periodic model; zero is allowed |
 | Relative delay threshold / maximum hold | 10% / 120 seconds, periodic model; hold may be `None` |
@@ -203,7 +197,7 @@ to the next segment. `end_links` carries forward the state before that boundary.
 The plan validates operation order and connection existence once on construction.
 
 The default generator anchors its periodic phase at the first start and retains
-pending setups across requests. Setup completes at selection time + duration,
+pending setups across requests. First-epoch selections establish at the epoch and Runner restores them before starting its clock. Later acquisitions complete at selection time + duration,
 including between samples. Initial properties use the latest evaluated values.
 If selection disappears at a coincident sample, it cancels setup before enabling
 the link. No continuous-contact guarantee is inferred between samples.

@@ -30,6 +30,14 @@ class Deployment:
         return {item["Config"]["Labels"]["com.docker.compose.service"]: item for item in facts}
 
 
+    def ready_batches(self):
+        """Yield newly running services as a deployment makes them available."""
+        yield self.containers()
+
+    def local_endpoints(self, edge):
+        """Nodes that must register here before this link can be applied."""
+        return edge
+
     def __enter__(self):
         try:
             self.up()

@@ -53,6 +53,7 @@ export class DataSource {
     protected _nodes: EmulatorNode[];
     protected _nets: EmulatorNetwork[];
     private readonly _wsProtocol: string;
+    public skyseedStream = false;
     private _socket!: WebSocket;
     private _socketVis!: WebSocket;
     protected _connected: boolean;
@@ -93,6 +94,7 @@ export class DataSource {
         const config: AxiosRequestConfig = {
             method,
             url,
+            ...(method === 'POST' && url === '/sniff' ? {timeout: 0} : {}),
             ...(method === 'POST' || method === 'PUT'
                 ? {
                     headers: {'Content-Type': 'application/json;charset=UTF-8'},
@@ -129,13 +131,17 @@ export class DataSource {
         }
     }
 
+    protected async loadInventory() {
+        this._nodes = (await this._load<EmulatorNode[]>('GET', `/container`)).result;
+        this._nets = (await this._load<EmulatorNetwork[]>('GET', `/network`)).result;
+    }
+
     /**
      * connect to api: start listening sniffer socket, load nodes/nets list.
      * call again when connected to reload nodes/nets.
      */
     async connect() {
-        this._nodes = (await this._load<EmulatorNode[]>('GET', `/container`)).result;
-        this._nets = (await this._load<EmulatorNetwork[]>('GET', `/network`)).result;
+        await this.loadInventory();
 
         if (this._connected) {
             return;
@@ -164,27 +170,29 @@ export class DataSource {
             }
         })
         const host = import.meta.env.MODE === 'development' ? import.meta.env.VITE_PROXY_ADDRESS.replace(/^https?:\/\//, '') : location.host
-        this._socket = new WebSocket(`${this._wsProtocol}://${host}${import.meta.env.VITE_SERVER_URL_PREFIX}/sniff`);
-        this._socket.addEventListener('message', (ev) => {
-            let msg = ev.data.toString();
+        if (!this.skyseedStream) {
+            this._socket = new WebSocket(`${this._wsProtocol}://${host}${import.meta.env.VITE_SERVER_URL_PREFIX}/sniff`);
+            this._socket.addEventListener('message', (ev) => {
+                let msg = ev.data.toString();
 
-            let object = JSON.parse(msg);
-            if (this._packetEventHandler) {
-                this._packetEventHandler(object);
-            }
-        });
+                let object = JSON.parse(msg);
+                if (this._packetEventHandler) {
+                    this._packetEventHandler(object);
+                }
+            });
 
-        this._socket.addEventListener('error', (ev) => {
-            if (this._errorHandler) {
-                this._errorHandler(ev);
-            }
-        });
+            this._socket.addEventListener('error', (ev) => {
+                if (this._errorHandler) {
+                    this._errorHandler(ev);
+                }
+            });
 
-        this._socket.addEventListener('close', (ev) => {
-            if (this._errorHandler) {
-                this._errorHandler(ev);
-            }
-        });
+            this._socket.addEventListener('close', (ev) => {
+                if (this._errorHandler) {
+                    this._errorHandler(ev);
+                }
+            });
+        }
         // vis set ws
         this._socketVis = new WebSocket(`${this._wsProtocol}://${host}${import.meta.env.VITE_SERVER_URL_PREFIX}/container/vis/set`);
         this._socketVis.addEventListener('message', (ev) => {
@@ -216,7 +224,7 @@ export class DataSource {
      */
     disconnect() {
         this._connected = false;
-        this._socket.close();
+        this._socket?.close();
         this._socketVis.close();
     }
 

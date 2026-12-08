@@ -9,6 +9,8 @@ Use `write_link` from the [saved-artifact tools](../README.md), passing Scene,
 both LinkPlan files and drawing context. The tool no longer builds a demo scene
 or replans; open the exported `index.html` directly.
 
+- Toggle individual Scene shells, change the zoom, or resize satellite points. The connection list follows the visible shells and shows 100 entries per page.
+- **Inter-shell links only** shows links between satellites in distinct Scene shells. Select one shell pair to filter the drawing, counts, connection list and timed operations. The selection follows the timeline. Append `?crossShell=1` to open in this view.
 - Drag the globe; choose a node, connection or exact event to inspect it.
 - Selection highlights; **Focus** isolates it. **Overview** restores the whole scene.
 - Enable candidate lines to compare opportunities against adopted selections.

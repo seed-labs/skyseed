@@ -1,7 +1,10 @@
 """Contract tests for independent late nodes and fixed scheduled times."""
 from datetime import datetime, timedelta, timezone
+from dataclasses import replace
 import json
 import time
+
+import pytest
 
 from skyseed.pc.compiler import BackendInstruction, PhysicalOperation, PhysicalPlan
 from skyseed.runner import Runner, Deployment
@@ -30,7 +33,15 @@ class SlowNodeChannel:
     def request(self, command, **parameters):
         started = time.monotonic()
         result = None
-        if command == "prepare_node":
+        if command == "node_slice":
+            result = []
+            for item in parameters["jobs"]:
+                if "node" in item:
+                    self.request("prepare_node", **item)
+                progress = self.request("step", job=item["job"])["result"]
+                progress["completed"] = time.monotonic()
+                result.append(progress)
+        elif command == "prepare_node":
             self.jobs[parameters["job"]] = [100 if parameters["node"] == "a" else 1, 1]
         elif command == "generation":
             self.generation += 1
@@ -95,6 +106,33 @@ def publications(tmp_path):
             for adoption in record["adoptions"] for node in adoption["nodes"]]
 
 
+@pytest.mark.parametrize("slow", ["apply", "publish"])
+def test_independent_calls_overlap_in_both_directions(monkeypatch, tmp_path, slow):
+    from threading import Event
+    entered, other_ran = Event(), Event()
+    observed = []
+    class Channel(SlowNodeChannel):
+        def request(self, command, **parameters):
+            if command in {"apply", "publish"}:
+                if command == slow:
+                    entered.set()
+                    assert other_ran.wait(3), f"{command} blocked the other stream"
+                else:
+                    assert entered.is_set()
+                    other_ran.set()
+                observed.append(command)
+            return super().request(command, **parameters)
+
+    monkeypatch.setattr(implementation, "CommandChannel", Channel)
+    route_time, link_time = (.15, .02) if slow == "apply" else (.02, .15)
+    route, = inputs([(0, .3, [(route_time, "b")])])
+    edge = PhysicalOperation(START + timedelta(seconds=link_time), "establish", ("a", "b"), ())
+    with Runner([route, replace(route, stream="link", operations=(edge,))],
+                TestDeployment(tmp_path), output=tmp_path / "run", program=b"test") as runner:
+        runner.run()
+    assert sorted(observed) == ["apply", "publish"]
+
+
 def test_three_slow_node_updates_do_not_block_later_independent_work(monkeypatch, tmp_path):
     monkeypatch.setattr(implementation, "CommandChannel", SlowNodeChannel)
     plans = inputs([(0, .01, []), (.01, .02, [(.01, "a")]),
@@ -105,6 +143,64 @@ def test_three_slow_node_updates_do_not_block_later_independent_work(monkeypatch
     adopted = publications(tmp_path)
     assert adopted[0][0] == "b"
     assert [node for node, _ in adopted].count("a") == 3
+
+
+def test_slow_link_backlog_allows_unfinished_table_to_prepare_and_publish(monkeypatch, tmp_path):
+    class Channel(SlowNodeChannel):
+        def request(self, command, **parameters):
+            response = super().request(command, **parameters)
+            if command == "apply":
+                time.sleep(.008)
+                response["completed"] = time.monotonic()
+            if command == "prepare_node":
+                self.jobs[parameters["job"]][0] = 20
+            return response
+
+    monkeypatch.setattr(implementation, "CommandChannel", Channel)
+    route, = inputs([(0, .12, [(.02, "a")])])
+    edge = PhysicalOperation(START + timedelta(seconds=.005), "update", ("a", "b"), ())
+    links = replace(route, stream="link", operations=(edge,) * 40)
+    with Runner([route, links], TestDeployment(tmp_path), output=tmp_path / "run", program=b"test") as runner:
+        runner.run()
+    receipts = [json.loads(line) for line in (tmp_path / "run/execution.jsonl").read_text().splitlines()]
+    updates = [r["activated"] for r in receipts if r["kind"] == "link"]
+    adoption, = [r["activated"] for r in receipts if r["kind"] == "route"]
+    assert len(updates) == 40
+    assert updates[0] < adoption < updates[-1]
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_netem_batch_preserves_completed_prefix_and_retries_only_unsent_work(monkeypatch, tmp_path, fail):
+    applied = []
+
+    class Channel(SlowNodeChannel):
+        def request(self, command, **parameters):
+            if command == "apply_updates":
+                entries = parameters["groups"][:2]
+                applied.extend(group[0]["parameters"]["sequence"] for group in entries)
+                now = time.monotonic()
+                result = {"receipts": [(now, now)] * len(entries)}
+                if fail:
+                    result["error"] = "netlink rejected next update"
+                return {"result": result}
+            if command == "apply":
+                applied.extend(i["parameters"]["sequence"] for i in parameters["instructions"])
+            return super().request(command, **parameters)
+
+    monkeypatch.setattr(implementation, "CommandChannel", Channel)
+    template, = inputs([(0, .03, [])])
+    operations = tuple(PhysicalOperation(START + timedelta(seconds=.01), "update", ("a", "b"),
+                       (BackendInstruction("netem.replace", "a", {"sequence": n}),)) for n in range(9))
+    plan = replace(template, stream="link", operations=operations)
+    with Runner([plan], TestDeployment(tmp_path), output=tmp_path / "run", program=b"test") as runner:
+        if fail:
+            with pytest.raises(RuntimeError, match="netlink rejected"):
+                runner.run()
+        else:
+            runner.run()
+    assert applied == list(range(2 if fail else 9))
+    records = list(map(json.loads, (tmp_path / "run/execution.jsonl").read_text().splitlines()))
+    assert len([r for r in records if r["kind"] == "link"]) == len(applied)
 
 
 def test_received_operations_run_while_later_input_is_unavailable(monkeypatch, tmp_path):
@@ -199,3 +295,78 @@ def test_stop_during_publication_does_not_start_background_work(monkeypatch, tmp
         assert runner._channel.commands[-1] == 'publish'
     records = [json.loads(line) for line in (tmp_path / 'run/execution.jsonl').read_text().splitlines()]
     assert records[-1]['kind'] == 'stopped'
+
+
+def test_staged_restore_and_waiting_successor_share_one_network(monkeypatch, tmp_path):
+    events = []
+
+    class Batches(TestDeployment):
+        def ready_batches(self):
+            facts = self.containers()
+            yield {"a": facts["a"]}
+            events.append("second batch")
+            yield {"b": facts["b"]}
+
+    class Channel(SlowNodeChannel):
+        def request(self, command, **parameters):
+            if command == "nodes":
+                events.append(tuple(target["node_id"] for target in parameters["targets"]))
+            if command == "apply":
+                events.extend(item["opcode"] for item in parameters["instructions"])
+            return super().request(command, **parameters)
+
+    monkeypatch.setattr(implementation, "CommandChannel", Channel)
+    first, second = inputs([(0, .02, []), (.02, .04, [])])
+    initial_route = PhysicalOperation(START, "install", "a", (BackendInstruction("initial", "a", {}),))
+    edge = PhysicalOperation(START, "establish", ("a", "b"), (BackendInstruction("edge", None, {}),))
+    first = replace(first, forwarding_backend="linux", initial_operations=(initial_route,))
+    link = replace(first, stream="link", initial_operations=(edge,))
+    actual_change = PhysicalOperation(second.start_time, "replace", "a", (BackendInstruction("successor", "a", {}),))
+    second = replace(second, forwarding_backend="linux",
+                     initial_operations=(replace(initial_route, timestamp=second.start_time),),
+                     operations=(actual_change,))
+    with Runner([first, link], Batches(tmp_path), output=tmp_path / "run") as runner:
+        assert events == [("a",), "initial", "second batch", ("b",), "edge"]
+        helper = runner._channel
+        runner.run()
+        idle = time.monotonic()
+        time.sleep(.03)
+        runner.run([second])
+        assert runner._channel is helper
+        assert events == [("a",), "initial", "second batch", ("b",), "edge", "successor"]
+    rows = [json.loads(line) for line in (tmp_path / "run/execution.jsonl").read_text().splitlines()]
+    clocks = [row for row in rows if row["kind"] == "clock"]
+    assert len(clocks) == 2 and clocks[1]["origin"] - idle >= .03
+    assert clocks[1]["start_time"] == second.start_time.isoformat()
+    assert len([row for row in rows if row["kind"] == "ready"]) == 1
+    assert len([row for row in rows if row["kind"] == "drained"]) == 2
+
+
+def test_replay_restores_boundary_before_next_clock(monkeypatch, tmp_path):
+    class Channel(SlowNodeChannel):
+        def request(self, command, **parameters):
+            if command == "prepare":
+                self.generation += 1
+                self.jobs[parameters["job"]] = [1, self.generation]
+            return super().request(command, **parameters)
+
+    monkeypatch.setattr(implementation, "CommandChannel", Channel)
+    first, following = inputs([(0, .02, []), (.02, .1, [(.02, "b"), (.05, "b")])])
+    edge = PhysicalOperation(following.start_time, "establish", ("a", "b"), ())
+    link = replace(following, stream="link", operations=(edge,))
+    with Runner([first], TestDeployment(tmp_path), output=tmp_path / "run", program=b"test") as runner:
+        runner.run()
+        old_channel = runner._channel
+        runner.prepare_replay([link, following])
+        time.sleep(.03)
+        runner.run()
+        assert old_channel is runner._channel
+    rows = [json.loads(line) for line in (tmp_path / "run/execution.jsonl").read_text().splitlines()]
+    clocks = [i for i, row in enumerate(rows) if row["kind"] == "clock"]
+    prepare, = [i for i, row in enumerate(rows) if row["kind"] == "replay_prepare"]
+    ready, = [i for i, row in enumerate(rows) if row["kind"] == "replay_ready"]
+    assert clocks[0] < prepare < ready < clocks[1]
+    assert [r["kind"] for r in rows[prepare:ready] if r["kind"] in {"link", "route"}] == ["link", "route"]
+    assert rows[clocks[1]]["origin"] - rows[ready]["completed"] >= .03
+    later, = [r for r in rows[clocks[1]:] if r["kind"] == "route"]
+    assert later["adoptions"][0]["scheduled"] == following.operations[-1].timestamp.isoformat()

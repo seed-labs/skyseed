@@ -45,11 +45,13 @@ def test_overhead_opposite_and_distance_limits():
 
 
 def test_elevation_and_below_surface_visibility():
-    physical = physical_at({'overhead':(6928137, 0, 0), 'low':(6478137, 1000000, 0),
-                            'buried':(6378136, 0, 0)}, min_ground_elevation_deg=10)
-    assert [c.peer_id for c in physical.candidates_at(TIME, ['ground'])['ground']] == ['overhead']
-    physical.set_candidate_model(GeometricCandidateModel, model_options={'min_ground_elevation_deg':0})
-    assert [c.peer_id for c in physical.candidates_at(TIME, ['ground'])['ground']] == ['overhead', 'low']
+    points = {'overhead': (6928137, 0, 0), 'buried': (6378136, 0, 0)}
+    for angle in (24.9, 25.1):
+        points[str(angle)] = (6378137 + 1e6 * np.tan(np.radians(angle)), 1e6, 0)
+    reports = physical_at(points).candidates_at(TIME)
+    assert {c.peer_id for c in reports['ground']} == {'overhead', '25.1'}
+    assert 'ground' in {c.peer_id for c in reports['25.1']}
+    assert 'ground' not in {c.peer_id for c in reports['24.9']}
 
 
 def test_earth_obstruction_even_inside_isl_range():
@@ -136,8 +138,7 @@ def test_high_orbit_does_not_expand_short_range_isl_search(monkeypatch, ground):
     assert examined_points < len(points) ** 2 // 4
 
 
-@pytest.mark.parametrize('options', [{'max_isl_distance_m':0}, {'max_ground_distance_m':-1},
-                                    {'min_ground_elevation_deg':91}])
+@pytest.mark.parametrize('options', [{'max_isl_distance_m':0}, {'max_ground_distance_m':-1}])
 def test_invalid_geometry_options(options):
     with pytest.raises(ValueError):
         GeometricCandidateModel(**options)
