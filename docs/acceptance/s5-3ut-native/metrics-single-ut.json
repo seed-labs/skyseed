@@ -1,0 +1,54 @@
+{
+  "uts": {
+    "ut1": {
+      "address": "192.0.2.10",
+      "attached": true,
+      "server_peers": [
+        "10.150.13.254:42920"
+      ],
+      "server_sees_terminal_pool": false,
+      "tcp_echo": {
+        "echoes": 8446,
+        "timeouts": 1,
+        "max_consecutive_timeouts": 1,
+        "last_sequence": 8447,
+        "reconnects": 0
+      },
+      "attachments": 23,
+      "attached_nodes": [
+        "s5-orbit-003-satellite-0001",
+        "s5-orbit-003-satellite-0002",
+        "s5-orbit-003-satellite-0003",
+        "s5-orbit-003-satellite-0004",
+        "s5-orbit-003-satellite-0005",
+        "s5-orbit-003-satellite-0026",
+        "s5-orbit-003-satellite-0027",
+        "s5-orbit-003-satellite-0028",
+        "s5-orbit-003-satellite-0029",
+        "s5-orbit-003-satellite-0030",
+        "s5-orbit-003-satellite-0031",
+        "s5-orbit-003-satellite-0032",
+        "s5-orbit-003-satellite-0033",
+        "s5-orbit-003-satellite-0034",
+        "s5-orbit-003-satellite-0035",
+        "s5-orbit-003-satellite-0036",
+        "s5-orbit-003-satellite-0037",
+        "s5-orbit-003-satellite-0038",
+        "s5-orbit-003-satellite-0039",
+        "s5-orbit-003-satellite-0040",
+        "s5-orbit-003-satellite-0041",
+        "s5-orbit-003-satellite-0042",
+        "s5-orbit-003-satellite-0043"
+      ]
+    }
+  },
+  "all_registered": true,
+  "all_attached": true,
+  "no_terminal_pool_on_server": true,
+  "max_consecutive_timeouts": 1,
+  "total_echoes": 8446,
+  "total_attachments": 23,
+  "scheduled_handovers": {
+    "ut1": 22
+  }
+}

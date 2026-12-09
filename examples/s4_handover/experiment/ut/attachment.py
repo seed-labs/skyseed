@@ -14,6 +14,7 @@ import socket
 import struct
 import subprocess
 import sys
+import threading
 import time
 import uuid
 
@@ -236,6 +237,9 @@ class Attachment:
         self.original = os.open("/proc/self/ns/net", os.O_RDONLY)
         self.nodes = {}
         self.current = None
+        self.previous = None
+        self.generation = 0
+        self.detach_after = None
         self.ut_address = config.get("ut_address")
         self.star_index = self.ut_index = None
         self.stopped = False
@@ -326,25 +330,49 @@ class Attachment:
             ut["socket"].route(target + "/32", index=self.ut_index,
                                gateway=self.sat_address, source=address, protocol=252)
 
-    def attach(self, node, *, activated):
+    def _delayed_detach(self):
+        if self.detach_after is not None and time.monotonic() >= self.detach_after:
+            if self.current is not None:
+                self.attach(None, activated=False, force=True)
+
+    def _retire(self, previous):
+        if previous is None:
+            return
+        old = self.nodes[previous]["socket"]
+        ut = self.nodes["ut"]
+        for address in self.config["ground_ips"].values():
+            old.ingress(address, delete=True)
+        old.delete_link(old.link_index(self.interface))
+        if self.ut_address:
+            old.route(self.ut_address + "/32", protocol=252)
+        self.previous = None
+
+    def attach(self, node, *, activated, force=False):
         if node == self.current:
             return
+        if node is None and self.current is not None and not force:
+            if self.detach_after is None:
+                self.detach_after = time.monotonic() + 5.0
+                self.record("WAITING_RECONNECT", current=self.current, deadline=self.detach_after)
+                threading.Timer(5.0, self._delayed_detach).start()
+            return
+        if node is not None:
+            self.detach_after = None
+        if self.previous is not None:
+            self._retire(self.previous)
         previous = self.current
         ut = self.nodes["ut"]
-        if previous is not None:
-            old = self.nodes[previous]["socket"]
-            for address in self.config["ground_ips"].values():
-                old.ingress(address, delete=True)
-            old.delete_link(old.link_index(self.interface))
-            if self.ut_address:
-                old.route(self.ut_address + "/32", protocol=252)
-                for address in self.config["ground_ips"].values():
-                    ut["socket"].route(address + "/32", protocol=252)
-            self.current = None
         if node is not None:
             channel = self.nodes[node]["socket"]
-            channel.create_veth(self.interface, self.interface, ut["namespace"])
-            star_index, ut_index = channel.link_index(self.interface), ut["socket"].link_index(self.interface)
+            # Make-before-break: the new access veth is created and addressed
+            # while the old route still carries traffic.  The UT route is then
+            # replaced in one netlink operation, and the old veth is retired
+            # only after the return-route watcher has moved the GS next hop.
+            self.generation += 1
+            peer_name = "{}{}".format(self.interface, self.generation)
+            channel.create_veth(self.interface, peer_name, ut["namespace"])
+            star_index = channel.link_index(self.interface)
+            ut_index = ut["socket"].link_index(peer_name)
             self.star_index, self.ut_index = star_index, ut_index
             for owner, index, address, mac, peer, peer_mac in (
                 (channel, star_index, "{}/{}".format(self.sat_address, self.access.prefixlen),
@@ -356,12 +384,16 @@ class Attachment:
                 owner.local_ingress_ipv4(index)
                 owner.address(index, address)
                 owner.neighbour(index, peer, peer_mac)
-            # Keep a control path during registration, before the lease exists.
             ut["socket"].route("0.0.0.0/0", index=ut_index, gateway=self.sat_address,
                                protocol=252)
             self.current = node
             if self.ut_address:
                 self._address_routes(node)
+        else:
+            self.current = None
+        if previous is not None:
+            self.previous = previous
+            threading.Timer(1.0, self._retire, args=(previous,)).start()
         self.record("attachment", previous=previous, node=node, route_activated=activated)
         state_file = self.output / "attachment-state.tmp"
         state_file.write_text(json.dumps({"node": node}))
@@ -401,6 +433,12 @@ class Attachment:
         if newest is not None:
             return newest
         if self.current in active:
+            return self.current
+        if self.current is not None:
+            # Make-before-break: a route batch may withdraw the old serving
+            # rule before the next batch carries the new one.  Keep the old
+            # access state; the new state can be added in parallel later.
+            self.record("WAITING_RECONNECT", current=self.current, active=sorted(active))
             return self.current
         return next(iter(sorted(active)), None)
 
@@ -443,6 +481,11 @@ class Attachment:
                     break
 
     def close(self):
+        if getattr(self, 'previous', None) is not None:
+            try:
+                self._retire(self.previous)
+            except OSError:
+                pass
         errors = []
 
         def remove(operation, *args, **kwargs):

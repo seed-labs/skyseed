@@ -212,6 +212,11 @@ if __name__ == "__main__":
     scene = Scene.load(output / "scene/scene.scene")
     build = json.loads((output / "build.json").read_text())
     manifest = json.loads((output / "agents/manifest.json").read_text())
+    only = os.environ.get("SKYSEED_ONLY_UT")
+    if only:
+        manifest["uts"] = [ut for ut in manifest["uts"] if ut["ut_id"] == only]
+        if not manifest["uts"]:
+            raise SystemExit("unknown SKYSEED_ONLY_UT: " + only)
     plans = output / "plans/physical/bpf.plan"
     run_output = output / "runs" / datetime.now().strftime("run-%Y%m%d-%H%M%S")
     project = os.environ.get("SKYSEED_PROJECT", "skyseed-s4")
@@ -230,6 +235,10 @@ if __name__ == "__main__":
             setup_data_mesh(deployment, output, manifest)
             if os.environ.get("SKYSEED_AGENTS", "1") == "1":
                 start_node_agents(deployment, output)
+            for ut in manifest["uts"]:
+                _docker("exec", ut["anchor_gs"], "sysctl", "-w",
+                        "net.netfilter.nf_conntrack_tcp_timeout_established=86400",
+                        check=False)
             with Runner(load_plans(plans), deployment, output=run_output) as runner:
                 console.phase("Runner ready; preparing {} UT attachments".format(
                     len(manifest["uts"])))
