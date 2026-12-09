@@ -150,7 +150,7 @@ def _summary(log):
         "timeouts": timeouts,
         "max_consecutive_timeouts": maximum,
         "last_sequence": max((item.get("sequence", 0) for item in records), default=0),
-        "reconnects": sum(1 for item in records if item.get("kind") == "connected"),
+        "reconnects": max(0, sum(1 for item in records if item.get("kind") == "connected") - 1),
     }
 
 

@@ -4,8 +4,8 @@ constellation: S5
 num_uts: 3
 locations:
   - [26.2, -4.2]
-  - [40.0, -74.0]
-  - [35.6, 139.7]
+  - [50.0, 10.0]
+  - [-45.0, 170.0]
 # Accelerated shell period: 1200 s means a natural reselection roughly every
 # 30 s for the S5 shell (43 satellites / 1200 s).
 period_s: 1200

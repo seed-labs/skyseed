@@ -272,6 +272,8 @@ def full_configs(scene, output: Path):
         manifest_uts.append({
             "ut_id": ut["ut_id"],
             "zone": ut["zone"],
+            "latitude_deg": ut["latitude_deg"],
+            "longitude_deg": ut["longitude_deg"],
             "satellite": ut["initial_satellite"],
             "anchor_gs": ut["anchor_gs"],
             "anchor_control": "10.99.{}.2".format(index + 1),

@@ -22,6 +22,9 @@ class MapState {
         this.origin = null;
         this.elapsed = 0;
         this.service = null;
+        this.attachments = Array.isArray(config.attachments) ? config.attachments
+            : (config.attachment ? [config.attachment] : []);
+        this.services = new Map();
         for (const node of Object.values(this.nodes)) {
             node.interfaces = [];
             node.running = node.container_state === 'running';
@@ -118,13 +121,15 @@ class MapState {
         this.commit(changed);
     }
 
-    attach(peer) {
-        if (peer === this.service) return;
-        const a = this.config.attachment, changed = changes();
-        if (this.service) this.setLink(JSON.stringify([a.node, this.service]), null, [], changed);
+    attach(peer, a = this.attachments[0]) {
+        if (!a) return;
+        const current = this.services.get(a.node), changed = changes();
+        if (peer === current) return;
+        if (current) this.setLink(JSON.stringify([a.node, current]), null, [], changed);
         if (peer) this.setLink(JSON.stringify([a.node, peer]), [
             {...a.local, node_id: a.node}, {...a.remote, node_id: peer},
         ], [], changed);
+        this.services.set(a.node, peer);
         this.service = peer;
         this.commit(changed);
     }
@@ -139,7 +144,8 @@ class MapState {
         const elapsed = this.origin === null ? this.elapsed : Math.max(0, Number(process.hrtime.bigint()) / 1e9 - this.origin);
         const clock = {elapsed, seconds: this.config.period ? elapsed % this.config.period : elapsed,
             period: this.config.period, phase: this.phase, updated: Date.now() / 1000,
-            service: this.service, revision: this.revision};
+            service: this.service, services: Object.fromEntries(this.services),
+            revision: this.revision};
         if (!Number.isInteger(since) || since > this.revision || since < (this.history[0]?.rev ?? 1) - 1) {
             return {...clock, layout: this.config.layout, nodes: this.nodes, zones: this.zones,
                 links: [...this.links.values()]};

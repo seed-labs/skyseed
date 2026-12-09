@@ -87,7 +87,18 @@ async function followFile(file, apply, status) {
     const buffer = Buffer.alloc(256 * 1024);
     try {
         for (;;) {
-            const {bytesRead} = await fd.read(buffer, 0, buffer.length, offset);
+            let bytesRead;
+            try {
+                ({bytesRead} = await fd.read(buffer, 0, buffer.length, offset));
+            } catch (error) {
+                // /mnt/d bind mounts can report ENODATA between a writer's
+                // append and flush, or at EOF.  Treat it as "no data yet".
+                if (['ENODATA', 'EAGAIN', 'EINTR'].includes(error.code)) {
+                    await sleep(200);
+                    continue;
+                }
+                throw error;
+            }
             if (!bytesRead) { await sleep(200); continue; }
             offset += bytesRead;
             const lines = (partial + buffer.toString('utf8', 0, bytesRead)).split('\n');

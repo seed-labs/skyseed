@@ -20,7 +20,7 @@ class ServiceAssignmentModel(Protocol):
 
 
 class HighestElevationServiceAssignmentModel:
-    def __init__(self, *, min_elevation_deg=5.0):
+    def __init__(self, *, min_elevation_deg=25.0):
         if not isfinite(min_elevation_deg) or not 0 <= min_elevation_deg <= 90:
             raise ValueError("service elevation must lie between 0 and 90 degrees")
         self.min_elevation_deg = min_elevation_deg

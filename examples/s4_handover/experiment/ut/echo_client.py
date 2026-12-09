@@ -5,6 +5,7 @@ One line per observation, written as JSONL.  ``sequence`` only increases; a
 handover that briefly drops packets shows up as ``timeout`` records and a
 reconnect, not as a reset sequence or a silent gap.
 """
+import errno
 import json
 import socket
 import sys
@@ -23,6 +24,7 @@ timeouts = 0
 consecutive = 0
 maximum = 0
 reconnects = 0
+first_connection = True
 socket_object = None
 stream = None
 
@@ -50,11 +52,13 @@ def close():
 
 
 def connect():
-    global socket_object, stream, reconnects
+    global socket_object, stream, reconnects, first_connection
     socket_object = socket.create_connection((HOST, PORT), timeout=2.0)
     socket_object.settimeout(0.5)
     stream = socket_object.makefile("rwb", buffering=0)
-    reconnects += 1
+    if not first_connection:
+        reconnects += 1
+    first_connection = False
     record("connected", local=list(socket_object.getsockname()),
            peer=list(socket_object.getpeername()), reconnects=reconnects)
 
@@ -84,13 +88,18 @@ while time.time() - started < DURATION:
         consecutive += 1
         maximum = max(maximum, consecutive)
         record("timeout", sequence=sequence, consecutive=consecutive)
-        if consecutive >= 3:
-            close()
-            time.sleep(0.05)
     except OSError as error:
-        record("reconnect", sequence=sequence, error=str(error))
-        close()
-        time.sleep(0.1)
+        # A handover can briefly make the data path unreachable while the
+        # same TCP socket remains valid.  Do not tear down the connection
+        # for a transient routing error; only a real reset is a reconnect.
+        if error.errno in (errno.ENETUNREACH, errno.EHOSTUNREACH,
+                           errno.EINVAL, errno.EAGAIN, errno.ETIMEDOUT):
+            record("path_down", sequence=sequence, error=str(error))
+            time.sleep(0.05)
+        else:
+            record("reconnect", sequence=sequence, error=str(error))
+            close()
+            time.sleep(0.1)
     now = time.time()
     next_send += INTERVAL
     if next_send > now:

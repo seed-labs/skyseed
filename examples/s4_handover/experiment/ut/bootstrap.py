@@ -24,7 +24,7 @@ def _elevation_deg(observer, target, up):
 
 
 def best_satellite(scene, physical, timestamp, *, latitude=None, longitude=None,
-                   minimum_deg=5.0):
+                   minimum_deg=25.0):
     """Highest satellite above a point's horizon at ``timestamp``."""
     experiment = scene.data["experiment"]
     latitude = experiment["ut_latitude_deg"] if latitude is None else latitude
@@ -47,7 +47,7 @@ def best_satellite(scene, physical, timestamp, *, latitude=None, longitude=None,
     return ranked
 
 
-def best_anchor(scene, physical, timestamp, satellite, *, minimum_deg=10.0, exclude=()):
+def best_anchor(scene, physical, timestamp, satellite, *, minimum_deg=25.0, exclude=()):
     """Ground station that ``satellite`` can reach now, highest elevation first."""
     grounds = {station.node_id: station for station in scene.get_ground_stations()}
     candidates = physical.candidates_at(timestamp, node_ids=[satellite])[satellite]

@@ -41,4 +41,4 @@ ESTAB 0 0 10.150.13.10:9000 10.150.13.254:45140
 
 - InternetMap2 live：`http://localhost:8080/pro/map`（运行期间已验证 HTTP 200；实验结束后容器已回收）。
 - 3D 地球：`.s5out/scene/globe-3d.html`；静态预览 `.s5out/scene/globe-preview.png`。
-- 原始记录：`/mnt/d/program/Graduation2027/.s5out/runs/run-20261206-163049`
+- 原始记录：`/home/chenhaochang/.s5out/runs/run-20261206-163049`

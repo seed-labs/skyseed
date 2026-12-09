@@ -50,7 +50,7 @@ class GeometricCandidateModel:
         self,
         *,
         max_isl_distance_m=6_000_000.0,
-        min_ground_elevation_deg=5.0,
+        min_ground_elevation_deg=25.0,
         max_ground_distance_m=None,
     ):
         for name, value in (

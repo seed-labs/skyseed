@@ -23,6 +23,23 @@ exports.resolve = id => {
     return matches[0].Id;
 };
 
+const attachmentStates = new Map();
+function attachmentValue(a) {
+    try {
+        const value = JSON.parse(fs.readFileSync(path.join(root, a.file)))[a.field];
+        attachmentStates.set(a.file, value);
+        return value;
+    } catch (error) {
+        // The UT helper replaces this file atomically on /mnt/d; a reader can
+        // land on the ENODATA window.  Keep the last known attachment instead
+        // of failing the whole map request.
+        if (['ENODATA', 'ENOENT', 'EAGAIN', 'EINTR'].includes(error.code)) {
+            return attachmentStates.has(a.file) ? attachmentStates.get(a.file) : null;
+        }
+        throw error;
+    }
+}
+
 async function interfaces(container) {
     const exec = await container.exec({Cmd: ['ip', '-j', 'address'], AttachStdout: true, AttachStderr: true, Tty: true});
     const stream = await exec.start({Tty: true}), bytes = [];
@@ -47,9 +64,10 @@ exports.install = app => {
     app.get('/api/v1/skyseed', (req, res) => {
         try {
             if (failure) throw new Error(failure);
-            if (config.attachment) {
-                const {file, field} = config.attachment;
-                state.attach(JSON.parse(fs.readFileSync(path.join(root, file)))[field]);
+            const attachments = Array.isArray(config.attachments) ? config.attachments
+                : (config.attachment ? [config.attachment] : []);
+            for (const a of attachments) {
+                state.attach(attachmentValue(a), a);
             }
             const since = req.query.run === run ? Number(req.query.since) : null;
             res.json({ok: true, result: {run, ...state.response(since)}});

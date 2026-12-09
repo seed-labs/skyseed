@@ -4,7 +4,12 @@ import {capture} from './capture.mjs';
 export async function start(ui, source, config) {
     let state = null, selected = null, fitted = false, stopped = false, timer;
     let edgeStyles = new Map(), byContainer = new Map(), relatedZones = new Map(), orbitLabels = [];
-    const flashes = new Map(), watched = new Map();
+    const flashes = new Map(), watched = new Map(), utZones = new Map();
+    const UT_COLORS = [
+        {background: '#dbeafe', border: '#2563eb'},
+        {background: '#fef3c7', border: '#d97706'},
+        {background: '#fce7f3', border: '#db2777'},
+    ];
     const storageKey = 'skyseed.watchedZones';
     let linkMap = new Map(), nodeDetails = null;
     const zoneId = id => `zone:${id}`;
@@ -105,7 +110,8 @@ export async function start(ui, source, config) {
             if (zones.length) result.push(zonePicker(zones));
             if (node.role === 'UT') {
                 pair(data, 'Zone', node.zone);
-                pair(data, 'Serving satellite', state.service ? state.nodes[state.service].name : '—');
+                const serving = state.services?.[selected] || state.service;
+                pair(data, 'Serving satellite', serving ? state.nodes[serving].name : '—');
                 for (const [id, ip] of Object.entries(node.ground_stations || {})) pair(data, state.nodes[id].name, ip);
             }
             const addresses = {};
@@ -311,12 +317,17 @@ export async function start(ui, source, config) {
             ui._edges.update(edgeStyle(edge));
         }
         watchedEdges.set(id,keys);
-        ui._nodes.update({id:zid,color:{background:'#eadcf8',border:keys.length?'#8153a2':'#b91c1c'}});
+        const terminal = utZones.get(id);
+        const paint = terminal ? UT_COLORS[terminal.index % UT_COLORS.length]
+            : {background: '#eadcf8', border: keys.length ? '#8153a2' : '#b91c1c'};
+        ui._nodes.update({id:zid,color:{background:paint.background,border:paint.border}});
     }
     const watchedEdges = new Map();
     function serviceEdge(id,satellite) {
+        const terminal = utZones.get(id);
+        const color = terminal ? UT_COLORS[terminal.index % UT_COLORS.length].border : '#9969ba';
         return {id:'service:'+id+':'+satellite,from:zoneId(id),to:state.nodes[satellite].container,
-            zone:id,width:1.5,dashes:true,color:{color:'#9969ba',highlight:'#75429b',hover:'#75429b'},
+            zone:id,width:1.5,dashes:true,color:{color,highlight:color,hover:color},
             title:'Zone 服务关系 / Zone service'};
     }
 
@@ -341,10 +352,14 @@ export async function start(ui, source, config) {
         const region = state.layout.zones;
         for (const [id, slot] of watched) {
             const zone = state.zones[id], prefix = zone.prefix;
+            const terminal = utZones.get(id);
+            const paint = terminal ? UT_COLORS[terminal.index % UT_COLORS.length] : null;
             nodes.push({id: zoneId(id), type: 'network', collapsed: false, shape: 'diamond', size: 24, font: {size: 22},
-                label: `${id}\n${prefix || '未分配 IP'}`, title: '关注的 Zone / Watched Zone',
+                label: `${terminal ? terminal.id + ' · ' : ''}${id}\n${prefix || '未分配 IP'}`,
+                title: terminal ? `${terminal.id} · Watch Zone / 关注 Zone` : '关注的 Zone / Watched Zone',
                 x: region.x + slot % region.columns * region.dx, y: region.y + Math.floor(slot / region.columns) * region.dy, fixed: true, physics: false,
-                color: {background: '#eadcf8', border: zone.serving.length ? '#8153a2' : '#b91c1c'},
+                color: paint ? {background: paint.background, border: paint.border}
+                    : {background: '#eadcf8', border: zone.serving.length ? '#8153a2' : '#b91c1c'},
                 object: {Id: zoneId(id), meta: {emulatorInfo: {name: id, scope: 'Zone', prefix, type: 'local'},
                     relation: {parent: new Set()}}}});
         }
@@ -368,8 +383,11 @@ export async function start(ui, source, config) {
     }
 
     function showStatus() {
+        const services = state.services && Object.keys(state.services).length
+            ? Object.entries(state.services).map(([ut, satellite]) => `${ut}→${satellite}`).join(' ')
+            : (state.service ? 'UT→' + state.service : '');
         status.innerText = `${state.phase} · ${state.seconds.toFixed(1)} s${state.period ? ' · cycle '+(Math.floor(state.elapsed/state.period)+1) : ''}` +
-            (state.service ? '\nUT → '+state.service : '') + `\n${byContainer.size} containers · ${linkMap.size} links · ` +
+            (services ? '\n' + services : '') + `\n${byContainer.size} containers · ${linkMap.size} links · ` +
             `${watched.size} 关注的 Zone / watched Zones`;
         // Do not replace an open native Zone selector while the user chooses.
         if (config.detailsDialogVisible.value && !document.activeElement?.matches('[data-skyseed-zones]')) config.details.value = details();
@@ -439,6 +457,13 @@ export async function start(ui, source, config) {
             delete state.links;
             byContainer = new Map(Object.entries(state.nodes).map(([identity, node]) => [node.container, Object.assign(node,{identity})]));
             relatedZones = new Map();
+            utZones.clear();
+            const terminals = Object.values(state.nodes).filter(node => node.role === 'UT');
+            terminals.forEach((node, index) => {
+                if (!state.zones[node.zone]) return;
+                utZones.set(node.zone, {id: node.name || node.zone, index});
+                relatedZones.set(node.container, [node.zone]);
+            });
             for (const [id, zone] of Object.entries(state.zones)) {
                 for (const node of [...zone.ground_stations, ...zone.serving]) {
                     const container = state.nodes[node].container;
@@ -446,8 +471,6 @@ export async function start(ui, source, config) {
                     relatedZones.get(container).push(id);
                 }
             }
-            const ut = Object.values(state.nodes).find(node => node.role === 'UT');
-            if (state.zones[ut?.zone]) relatedZones.set(ut.container, [ut.zone]);
             if (!fitted) {
                 const orbits = new Map();
                 for (const node of Object.values(state.nodes)) {
@@ -465,12 +488,14 @@ export async function start(ui, source, config) {
                     const entries = saved === null ? [] : JSON.parse(saved);
                     for (const [id, slot] of entries) if (state.zones[id]) watched.set(id, slot);
                 } catch { watched.clear(); }
-                // Restore extra watches without letting an old list hide the current UT Zone.
-                if (state.zones[ut?.zone] && !watched.has(ut.zone)) {
+                // Restore extra watches without letting an old list hide any
+                // current UT Zone; all three terminals are shown by default.
+                for (const [zone, terminal] of utZones) {
+                    if (watched.has(zone)) continue;
                     let slot = 0;
                     const used = new Set(watched.values());
                     while (used.has(slot)) slot++;
-                    watched.set(ut.zone, slot);
+                    watched.set(zone, slot);
                 }
             }
             render();

@@ -62,6 +62,12 @@ def _schedule(plans, nodes, zones):
             stamp = (op.timestamp - start) // timedelta(microseconds=1)
             if plan.stream == "link":
                 identity = json.dumps(op.target, separators=(",", ":"))
+                # The first batch also carries state-only instructions such as
+                # nat.masquerade.  Their target is one node name, not a veth
+                # endpoint pair; give the viewer an empty link record so it
+                # ignores the receipt instead of dereferencing a missing one.
+                if identity not in links:
+                    links[identity] = {"link_id": [op.target], "endpoints": []}
                 updates.setdefault(f"{stamp}|{identity}", []).append(
                     [dict(i.parameters) for i in op.instructions if i.opcode == "netem.replace"])
             elif zones:
@@ -99,8 +105,11 @@ def configuration(scene, deployment, plans, zones, extra, period, positions):
     if missing:
         raise ValueError(f"Scene nodes missing from deployment: {missing}")
     attachment = None
+    attachments = []
     if extra:
         external, attachment = extra(layout)
+        attachments = attachment if isinstance(attachment, (list, tuple)) else (
+            [attachment] if attachment else [])
         if nodes.keys() & external.keys():
             raise ValueError("extra map node duplicates a Scene node")
         nodes.update(external)
@@ -113,7 +122,8 @@ def configuration(scene, deployment, plans, zones, extra, period, positions):
                                 "prefix": prefixes.get(e.endpoint_id, ""), "ground_stations": zones[e.endpoint_id]}
                  for e in scene.get_endpoints("geographic-zone/v1") if zones and e.endpoint_id in zones}
     return dict(nodes=nodes, layout=layout, links=links, updates=updates, routes=routes, zones=endpoints,
-                attachment=attachment, start=start.isoformat(), period=period, positions=bool(positions))
+                attachment=attachments[0] if attachments else None, attachments=attachments,
+                start=start.isoformat(), period=period, positions=bool(positions))
 
 
 class InternetMap:
