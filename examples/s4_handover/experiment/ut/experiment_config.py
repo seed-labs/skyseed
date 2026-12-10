@@ -18,6 +18,7 @@ DEFAULTS = {
     "period_s": 300.0,
     "ut_pool": "192.0.2.0/22",
     "duration": 600,
+    "require_distinct_anchors": True,
 }
 
 
@@ -60,7 +61,7 @@ def load_experiment_config(path=None):
     if not shells or any(item not in {"S1", "S2", "S3", "S4", "S5"} for item in shells):
         raise ValueError(f"constellation must contain S1-S5, got {constellation!r}")
     num_uts = int(data["num_uts"])
-    if not 1 <= num_uts <= 8:
+    if not 1 <= num_uts <= 20:
         raise ValueError("num_uts must be between 1 and 8")
     pool = ipaddress.ip_network(str(data["ut_pool"]), strict=False)
     if pool.prefixlen > 24:
@@ -89,6 +90,7 @@ def load_experiment_config(path=None):
         "period_s": float(data["period_s"]) if data.get("period_s") is not None else None,
         "ut_pool": str(pool),
         "duration": int(data["duration"]),
+        "require_distinct_anchors": bool(data.get("require_distinct_anchors", True)),
         "ut_pools": [str(subnet) for subnet in subnets[:num_uts]],
     })
     data.pop("_path", None)

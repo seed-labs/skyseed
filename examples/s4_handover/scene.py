@@ -78,7 +78,7 @@ def _ut_entries(config, scene, count):
             "access_prefix": "10.200.{}.0/30".format(index),
         })
     zones = [entry["zone"] for entry in entries]
-    if len(set(zones)) != len(zones):
+    if config.get("require_distinct_anchors", True) and len(set(zones)) != len(zones):
         raise ValueError("each UT must be in a different Zone; got {}".format(zones))
     return entries
 
@@ -146,6 +146,7 @@ def build_scene(shells=None, config=None):
         "ut_pool": first["pool"],
         "zone": first["zone"],
         "duration": config.get("duration", 600),
+        "require_distinct_anchors": config.get("require_distinct_anchors", True),
     })
     return scene
 

@@ -1,0 +1,12 @@
+constellation: S5
+num_uts: 5
+require_distinct_anchors: false
+locations:
+  - [50.04964, -5.18143]
+  - [50.3298, 8.47082]
+  - [38.60842, -0.6007]
+  - [37.794324, 12.493115]
+  - [52.404967, -0.219117]
+period_s: 1200
+ut_pool: 192.0.2.0/22
+duration: 600

@@ -130,10 +130,16 @@ def _link_addresses(links):
 
 
 def _first_link_targets(plan_path: Path):
+    """All link targets, including bootstrap feeders established after t=0."""
+    links = []
+    seen = False
     for plan in load_plans(plan_path):
         if getattr(plan, "stream", None) == "link":
-            return plan.targets.get("links", ())
-    raise ValueError(f"no link plan in {plan_path}")
+            seen = True
+            links.extend(plan.targets.get("links", ()))
+    if not seen:
+        raise ValueError(f"no link plan in {plan_path}")
+    return links
 
 
 def full_configs(scene, output: Path):

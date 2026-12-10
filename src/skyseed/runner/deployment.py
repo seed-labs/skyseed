@@ -12,6 +12,9 @@ class Deployment:
             self.command.extend(["-p", project])
 
     def up(self, *, build=False):
+        import os
+        if os.environ.get("SKYSEED_ALREADY_UP") == "1":
+            return
         command = [*self.command, "up", "-d"]
         if build:
             command.append("--build")

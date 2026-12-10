@@ -25,7 +25,7 @@ class AnchoredLinkSelection(RetainFirstLinkSelectionModel):
         present = {frozenset(candidate.endpoints) for candidate in selected}
         for candidate in candidates:
             pair = frozenset(candidate.endpoints)
-            if pair in self._forced and pair not in present and candidate.bidirectional:
+            if pair in self._forced and pair not in present:
                 selected.append(candidate)
                 present.add(pair)
         return tuple(selected)

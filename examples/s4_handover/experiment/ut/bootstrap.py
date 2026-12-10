@@ -65,6 +65,33 @@ def best_anchor(scene, physical, timestamp, satellite, *, minimum_deg=25.0, excl
     return node_id, elevation, -negative_distance
 
 
+def _satellite_holds(scene, physical, timestamp, latitude, longitude, satellite,
+                     *, seconds=5, floor_deg=25.0, step=1):
+    experiment = scene.data["experiment"]
+    observer = ground_ecef(latitude, longitude, experiment.get("ut_elevation_m", 0.0))
+    up = ground_up(latitude, longitude)
+    for offset in range(step, seconds + 1, step):
+        snapshot = physical.snapshot_at(timestamp + __import__("datetime").timedelta(seconds=offset))
+        position = snapshot.states[satellite].position_m
+        if not earth_visible(observer, position):
+            return False
+        if _elevation_deg(observer, position, up) < floor_deg:
+            return False
+    return True
+
+
+def _anchor_holds(scene, physical, timestamp, satellite, anchor,
+                  *, seconds=5, floor_deg=25.0, step=1):
+    for offset in range(step, seconds + 1, step):
+        future = timestamp + __import__("datetime").timedelta(seconds=offset)
+        candidates = physical.candidates_at(future, node_ids=[satellite])[satellite]
+        elevation = next((candidate.elevation_deg for candidate in candidates
+                          if candidate.peer_id == anchor), None)
+        if elevation is None or elevation < floor_deg:
+            return False
+    return True
+
+
 def _access_plan(scene, ut, satellite, anchor, anchor_elevation, distance_m, elevation):
     stations = [station.node_id for station in scene.get_ground_stations()]
     ground_address = "10.150.{}.254".format(stations.index(anchor))
@@ -106,17 +133,29 @@ def bootstrap(scene, physical, timestamp):
             "access_prefix": "10.200.0.0/30",
         }]
     used_anchors = set()
+    zone_anchors = {}
+    require_distinct = experiment.get("require_distinct_anchors", True)
     plans = []
     bootstraps = []
     for ut in uts:
         ranked = best_satellite(scene, physical, timestamp,
-                                latitude=ut["latitude_deg"], longitude=ut["longitude_deg"])
+                                latitude=ut["latitude_deg"], longitude=ut["longitude_deg"],
+                                minimum_deg=25.0)
         chosen = None
-        for elevation, satellite in ranked:
+        preferred = zone_anchors.get(ut["zone"])
+        for elevation, satellite in ranked[:12]:
+            if not _satellite_holds(scene, physical, timestamp, ut["latitude_deg"],
+                                    ut["longitude_deg"], satellite):
+                continue
             try:
                 anchor, anchor_elevation, distance_m = best_anchor(
-                    scene, physical, timestamp, satellite, exclude=used_anchors)
+                    scene, physical, timestamp, satellite, minimum_deg=25.0,
+                    exclude=used_anchors if require_distinct else ())
             except ValueError:
+                continue
+            if preferred is not None and anchor != preferred:
+                continue
+            if not _anchor_holds(scene, physical, timestamp, satellite, anchor):
                 continue
             chosen = (elevation, satellite, anchor, anchor_elevation, distance_m)
             break
@@ -126,6 +165,7 @@ def bootstrap(scene, physical, timestamp):
                     ut["ut_id"], [node for _, node in ranked]))
         elevation, satellite, anchor, anchor_elevation, distance_m = chosen
         used_anchors.add(anchor)
+        zone_anchors[ut["zone"]] = anchor
         plan, decision = _access_plan(scene, ut, satellite, anchor, anchor_elevation,
                                       distance_m, elevation)
         ut.update({

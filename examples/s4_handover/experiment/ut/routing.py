@@ -12,17 +12,23 @@ class TerminalRoutingModel(GroundStationZoneRoutingModel):
         uts = experiment.get("uts") or [{
             "zone": experiment["zone"], "anchor_gs": experiment.get("anchor_gs")}]
         locked = dict(self._associations)
+        terminal_anchors = {}
+        require_distinct = experiment.get("require_distinct_anchors", True)
         for ut in uts:
             anchor = ut.get("anchor_gs")
             zone = ut["zone"]
             if not anchor:
                 continue
-            previous = locked.get(zone)
-            if previous and previous[0] != anchor:
+            previous = terminal_anchors.get(zone)
+            if require_distinct and previous and previous != anchor:
                 raise ValueError(
                     "Zone {} is shared by two UTs with different anchors: {} vs {}".format(
-                        zone, previous[0], anchor))
-            locked[zone] = (anchor,)
+                        zone, previous, anchor))
+            terminal_anchors[zone] = anchor
+        # UTs are terminals, not the zone's nearest-GS base association.  Their
+        # chosen anchor replaces the base entry; only a second UT in the same
+        # zone with another anchor is an actual conflict.
+        locked.update({zone: (anchor,) for zone, anchor in terminal_anchors.items()})
         self._associations = MappingProxyType(locked)
 
     def ground_station_associations(self, scene):

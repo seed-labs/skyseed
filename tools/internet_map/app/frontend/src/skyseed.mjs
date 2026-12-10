@@ -5,11 +5,10 @@ export async function start(ui, source, config) {
     let state = null, selected = null, fitted = false, stopped = false, timer;
     let edgeStyles = new Map(), byContainer = new Map(), relatedZones = new Map(), orbitLabels = [];
     const flashes = new Map(), watched = new Map(), utZones = new Map();
-    const UT_COLORS = [
-        {background: '#dbeafe', border: '#2563eb'},
-        {background: '#fef3c7', border: '#d97706'},
-        {background: '#fce7f3', border: '#db2777'},
-    ];
+    function utColor(index) {
+        const hue = (index * 137.508) % 360;
+        return {background: `hsl(${hue} 85% 88%)`, border: `hsl(${hue} 70% 42%)`};
+    }
     const storageKey = 'skyseed.watchedZones';
     let linkMap = new Map(), nodeDetails = null;
     const zoneId = id => `zone:${id}`;
@@ -318,14 +317,14 @@ export async function start(ui, source, config) {
         }
         watchedEdges.set(id,keys);
         const terminal = utZones.get(id);
-        const paint = terminal ? UT_COLORS[terminal.index % UT_COLORS.length]
+        const paint = terminal ? utColor(terminal.index)
             : {background: '#eadcf8', border: keys.length ? '#8153a2' : '#b91c1c'};
         ui._nodes.update({id:zid,color:{background:paint.background,border:paint.border}});
     }
     const watchedEdges = new Map();
     function serviceEdge(id,satellite) {
         const terminal = utZones.get(id);
-        const color = terminal ? UT_COLORS[terminal.index % UT_COLORS.length].border : '#9969ba';
+        const color = terminal ? utColor(terminal.index).border : '#9969ba';
         return {id:'service:'+id+':'+satellite,from:zoneId(id),to:state.nodes[satellite].container,
             zone:id,width:1.5,dashes:true,color:{color,highlight:color,hover:color},
             title:'Zone 服务关系 / Zone service'};
@@ -353,7 +352,7 @@ export async function start(ui, source, config) {
         for (const [id, slot] of watched) {
             const zone = state.zones[id], prefix = zone.prefix;
             const terminal = utZones.get(id);
-            const paint = terminal ? UT_COLORS[terminal.index % UT_COLORS.length] : null;
+            const paint = terminal ? utColor(terminal.index) : null;
             nodes.push({id: zoneId(id), type: 'network', collapsed: false, shape: 'diamond', size: 24, font: {size: 22},
                 label: `${terminal ? terminal.id + ' · ' : ''}${id}\n${prefix || '未分配 IP'}`,
                 title: terminal ? `${terminal.id} · Watch Zone / 关注 Zone` : '关注的 Zone / Watched Zone',

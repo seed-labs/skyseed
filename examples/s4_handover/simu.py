@@ -99,7 +99,8 @@ if __name__ == "__main__":
     # at four.  Bootstrap feeders are chosen for the terminals, so force each
     # pair so registration has a path at t=0.
     link.set_selection_hook(AnchoredLinkSelection, model_options={
-        "forced": tuple((ut["initial_satellite"], ut["anchor_gs"]) for ut in uts)})
+        "forced": tuple((ut["initial_satellite"], ut["anchor_gs"]) for ut in uts),
+        "ground_station_limit": 64, "satellite_ground_limit": 64})
     (output / "bootstrap.json").write_text(json.dumps(
         {"uts": [{"ut_id": ut["ut_id"], "bootstrap": ut["bootstrap"],
                   "ut_access_plan": ut["access_plan"]} for ut in uts],

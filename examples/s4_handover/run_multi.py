@@ -26,11 +26,17 @@ def start_echo_servers(deployment, build, project, manifest):
                   for container in deployment.containers().values()
                   if container["Config"]["Labels"].get(SCENE_ID_LABEL)}
     servers = {}
+    by_network = {}
     for ut in manifest["uts"]:
+        network = "{}_net_150_access{}".format(project, ut["access_index"])
+        if network in by_network:
+            servers[ut["ut_id"]] = by_network[network]
+            print("Echo server {} reuses {} on {}".format(ut["ut_id"],
+                  by_network[network]["name"], network), flush=True)
+            continue
         anchor = containers[ut["anchor_gs"]]
         image = anchor["Config"]["Image"]
         name = "{}-echo-{}".format(project, ut["ut_id"])
-        network = "{}_net_150_access{}".format(project, ut["access_index"])
         _docker("rm", "-f", name, check=False)
         _docker("run", "-d", "--name", name, "--network", network,
                 "--ip", ut["echo_address"], "--entrypoint", "sleep", image, "infinity")
@@ -38,6 +44,7 @@ def start_echo_servers(deployment, build, project, manifest):
         _docker("exec", "-d", name, "python3", "/tmp/echo_server.py", "9000",
                 "/var/log/echo-server.log")
         servers[ut["ut_id"]] = {"name": name, "address": ut["echo_address"]}
+        by_network[network] = servers[ut["ut_id"]]
         print("Echo server {} {} on {}".format(ut["ut_id"], ut["echo_address"], network),
               flush=True)
     return servers
@@ -168,6 +175,8 @@ def collect_metrics(attachments, servers, run_output, output, build, manifest):
                         if '"accepted"' in line})
         assigned = [line.split("IP assigned by GS:", 1)[1].strip()
                     for line in ut_log.splitlines() if "IP assigned by GS:" in line]
+        (Path(run_output) / ut_id / "tcp-echo.jsonl").write_text(client_log)
+        (Path(run_output) / ut_id / "ut-agent.log").write_text(ut_log)
         events = []
         path = Path(run_output) / ut_id / "attachment.jsonl"
         if path.is_file():

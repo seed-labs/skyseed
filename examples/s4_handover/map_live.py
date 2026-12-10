@@ -39,13 +39,15 @@ positions = ROOT / "observations/map-positions.json"
 
 def all_terminals(layout):
     nodes, attachments = {}, []
+    total = len(manifest["uts"])
     for index, ut in enumerate(manifest["uts"]):
         terminal = json.loads((run / ut["ut_id"] / "terminal.json").read_text())
         container = json.loads(subprocess.check_output(
             ["docker", "inspect", terminal["ut_container"]]))[0]
         nodes[ut["ut_id"]] = {
             "name": ut["ut_id"], "role": "UT", "group": "UT",
-            "x": layout["ut"]["x"], "y": layout["ut"]["y"] + (index - 1) * 140,
+            "x": layout["ut"]["x"] + (index % 2) * 190,
+            "y": layout["ut"]["y"] + ((index // 2) - ((total + 1) // 2 - 1) / 2) * 120,
             "location": "{:.4f}, {:.4f}".format(ut["latitude_deg"], ut["longitude_deg"]),
             "identity_address": ut["service_address"], "zone": ut["zone"],
             "ground_stations": terminal["ground_ips"],
