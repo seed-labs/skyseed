@@ -181,6 +181,7 @@ def full_configs(scene, output: Path):
             "role": "ut",
             "ut_id": ut["ut_id"],
             "zone": ut["zone"],
+            "zone_schedule_ref": ut["zone"],
             "key": key,
             "control_address": None,
             "leased_address": True,

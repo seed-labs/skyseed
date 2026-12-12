@@ -16,6 +16,18 @@ def _schedule_for(ut, route_evaluations, start):
     return schedule
 
 
+def group_zone_schedules(uts, schedules):
+    """Deduplicate per-UT schedules by zone; same-zone schedules must agree."""
+    zones = {}
+    for ut in uts:
+        zone = ut["zone"]
+        schedule = schedules[ut["ut_id"]]
+        if zone in zones and zones[zone] != schedule:
+            raise ValueError("same-zone schedules differ for {}".format(zone))
+        zones[zone] = schedule
+    return zones
+
+
 def save_configuration(output, pc, duration, route_evaluations):
     scene = pc.scene
     network = pc.get_layer("network-layer")
@@ -34,6 +46,7 @@ def save_configuration(output, pc, duration, route_evaluations):
     for ut in uts:
         schedules[ut["ut_id"]] = (_schedule_for(ut, route_evaluations, start)
                                   if start is not None else [])
+    zone_schedules = group_zone_schedules(uts, schedules)
     combined = []
     for ut in uts:
         for event in schedules[ut["ut_id"]]:
@@ -45,6 +58,7 @@ def save_configuration(output, pc, duration, route_evaluations):
                "zones": len(scene.endpoints),
                "experiment": experiment,
                "handover_schedules": schedules,
+               "zone_handover_schedules": zone_schedules,
                "handover_schedule": combined,
                "routing": {"model": type(network.routing_model).__name__,
                            "ground_stations_per_zone": network.routing_model.ground_stations_per_zone,
