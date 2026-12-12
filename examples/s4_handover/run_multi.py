@@ -272,7 +272,8 @@ if __name__ == "__main__":
                             zone=ut["zone"], ut_id=ut["ut_id"],
                             interface="ssut{}".format(ut_index + 1),
                             access_base="169.254.{}.0/30".format(11 + ut_index),
-                            execution_file=run_output / "execution.jsonl"))
+                            execution_file=run_output / "execution.jsonl",
+                            zone_schedule=build.get("zone_handover_schedules", {}).get(ut["zone"])))
                         attachments.append((ut, attachment))
                         start_echo_client(attachment.container, ut["echo_address"])
                         threading.Thread(

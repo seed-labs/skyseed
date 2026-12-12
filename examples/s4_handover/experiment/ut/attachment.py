@@ -42,7 +42,7 @@ class TerminalAttachment:
                  agent_config=None, initial_node=None, ut_pool_prefix=None,
                  extra_ground_ips=(), address_timeout=120.0, runtime_bundle=None,
                  zone=None, ut_id="ut", interface=None, access_base=None,
-                 execution_file=None):
+                 execution_file=None, zone_schedule=None):
         self.scene, self.deployment, self.plans = scene, deployment, plans
         self.output = Path(output).resolve()
         self.grounds = ground_stations
@@ -53,6 +53,7 @@ class TerminalAttachment:
         self.ut_pool_prefix = ut_pool_prefix
         self.ut_id = ut_id
         self.zone = zone
+        self.zone_schedule = list(zone_schedule or ())
         self.interface = interface or ("ssut" if ut_id == "ut" else "ssut" + ut_id[-1])
         self.access_network = ip_network(access_base or "169.254.254.0/30")
         self.extra_ground_ips = tuple(extra_ground_ips)
@@ -152,6 +153,8 @@ class TerminalAttachment:
                       "address_file": "/proc/{}/root/run/ut/address.json".format(pid),
                       "address_timeout": self.address_timeout,
                       "execution_file": str(self.execution_file),
+                      "zone_schedule": self.zone_schedule,
+                      "zone_replay": os.environ.get("SKYSEED_ZONE_SCHEDULE_REPLAY") == "1",
                       "output": str(self.output)}
             path = self.output / "terminal.json"
             path.write_text(json.dumps(config, indent=2) + "\n")
@@ -225,6 +228,7 @@ class Attachment:
     def __init__(self, config):
         self.config = config
         self.changes = config["changes"]
+        self.zone_schedule = list(config.get("zone_schedule") or ())
         self.change_positions = {}
         self.output = Path(config["output"])
         self.interface = config.get("interface", "ssut")
@@ -443,6 +447,11 @@ class Attachment:
         return next(iter(sorted(active)), None)
 
     def follow(self):
+        if self.config.get("zone_replay") and self.zone_schedule:
+            if not self.ut_address:
+                self._await_address()
+                self._configure_address()
+            return self._follow_schedule()
         # The UT agent is already running and retrying REGISTER; the Runner
         # establishes the bootstrap feeder when the clock starts.  Wait for the
         # lease here, before moving any terminal route.
@@ -479,6 +488,55 @@ class Attachment:
                 elif event["kind"] in ("drained", "stopped"):
                     self.stopped = event["kind"] == "stopped"
                     break
+
+    def _wait_route_ready(self, target, *, timeout=2.0):
+        path = Path(self.config["execution_file"])
+        deadline = time.monotonic() + timeout
+        offset = getattr(self, "_ready_offset", 0)
+        while time.monotonic() < deadline:
+            try:
+                data = path.read_bytes()
+            except OSError:
+                data = b""
+            if len(data) > offset:
+                chunk = data[offset:].decode(errors="ignore")
+                offset = len(data)
+                for line in chunk.splitlines():
+                    if not line.endswith("}"):
+                        continue
+                    try:
+                        event = json.loads(line)
+                    except ValueError:
+                        continue
+                    if event.get("kind") != "route":
+                        continue
+                    for adoption in event.get("adoptions", ()):
+                        if target in adoption.get("nodes", ()):
+                            self._ready_offset = offset
+                            return True
+            self._ready_offset = offset
+            time.sleep(0.02)
+        self.record("schedule_readiness_timeout", node=target, timeout_s=timeout)
+        return False
+
+    def _follow_schedule(self):
+        """Replay the zone schedule, but only attach after its route is present."""
+        origin = time.monotonic()
+        self.record("schedule_replay", events=len(self.zone_schedule),
+                    zone=self.config.get("zone"))
+        for event in sorted(self.zone_schedule, key=lambda item: (item["seconds"], item["node"])):
+            delay = float(event["seconds"]) - (time.monotonic() - origin)
+            if delay > 0:
+                time.sleep(delay)
+            target = event["node"]
+            if target == self.current:
+                continue
+            if not self._wait_route_ready(target):
+                continue
+            self.attach(target, activated=True)
+            self.record("schedule_attach", node=target,
+                        scheduled_s=event["seconds"],
+                        actual_s=round(time.monotonic() - origin, 3))
 
     def close(self):
         if getattr(self, 'previous', None) is not None:
