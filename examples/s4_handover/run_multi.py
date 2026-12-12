@@ -50,6 +50,17 @@ def start_echo_servers(deployment, build, project, manifest):
     return servers
 
 
+def mesh_address(counter, host):
+    """Keep /30 mesh addresses valid past the 8-bit third octet."""
+    if counter < 256:
+        return "10.98.{}.{}".format(counter, host)
+    index = counter - 256
+    subnet = index
+    third = 200 + subnet // 63
+    fourth = 1 + (subnet % 63) * 4 + (host - 1)
+    return "10.98.{}.{}".format(third, fourth)
+
+
 def setup_control_links(deployment, manifest):
     containers = {container["Config"]["Labels"].get(SCENE_ID_LABEL): container
                   for container in deployment.containers().values()
@@ -95,8 +106,8 @@ def setup_data_mesh(deployment, output, manifest):
                 "anchor_pid": anchor["State"]["Pid"],
                 "sat_iface": "ssd{}".format(ut_index + 1),
                 "anchor_iface": "ssd{}".format(counter),
-                "sat_address": "10.98.{}.2".format(counter),
-                "anchor_address": "10.98.{}.1".format(counter),
+                "sat_address": mesh_address(counter, 2),
+                "anchor_address": mesh_address(counter, 1),
                 "routes": ["10.150.{}.0/24".format(ut["access_index"])],
             })
             counter += 1
