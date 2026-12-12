@@ -57,9 +57,17 @@ class GSService:
         retried REGISTER safe.  Without a pool this falls back to the static map
         so single-terminal scenarios keep working unchanged.
         """
+        explicit = self.config.get("service_addresses", {})
+        if ut in explicit:
+            # A per-UT static address must stay inside that UT's manifest pool.
+            address = explicit[ut]
+            self.leases[ut] = address
+            self.log("address_assigned", ut=ut, service_address=address,
+                     pool="static")
+            return address
         pool = self.address_pool()
         if pool is None:
-            return self.config["service_addresses"][ut]
+            return explicit[ut]
         if ut in self.leases:
             return self.leases[ut]
         network = ipaddress.IPv4Network(pool["prefix"], strict=False)
