@@ -343,10 +343,15 @@ class Attachment:
         if previous is None:
             return
         old = self.nodes[previous]["socket"]
-        ut = self.nodes["ut"]
         for address in self.config["ground_ips"].values():
-            old.ingress(address, delete=True)
-        old.delete_link(old.link_index(self.interface))
+            try:
+                old.ingress(address, delete=True)
+            except OSError:
+                pass
+        try:
+            old.delete_link(old.link_index(self.interface))
+        except OSError:
+            pass
         if self.ut_address:
             old.route(self.ut_address + "/32", protocol=252)
         self.previous = None
