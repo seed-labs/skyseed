@@ -1,4 +1,4 @@
-"""One InternetMap2 live view containing all three UTs."""
+"""One InternetMap2 live view containing all manifest UTs."""
 from contextlib import ExitStack
 import json
 import os
@@ -73,6 +73,6 @@ with ExitStack() as stack:
         run, zones=build.get("routing", {}).get("associations"),
         extra=all_terminals,
         positions=positions if positions.is_file() else None, port=8080))
-    print("3-UT live: http://localhost:8080/pro/map", flush=True)
+    print("{}-UT live: http://localhost:8080/pro/map".format(len(manifest["uts"])), flush=True)
     while True:
         time.sleep(60)
