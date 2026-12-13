@@ -269,6 +269,9 @@ if __name__ == "__main__":
                                   container["Name"].lstrip("/")
                                   for container in deployment.containers().values()
                                   if container["Config"]["Labels"].get(SCENE_ID_LABEL)}
+                    replay_mode = os.environ.get("SKYSEED_ZONE_SCHEDULE_REPLAY") == "1"
+                    schedule_origin_file = (run_output / "schedule-origin.json"
+                                             if replay_mode else None)
                     for ut_index, ut in enumerate(manifest["uts"]):
                         ut_output = run_output / ut["ut_id"]
                         ut_output.mkdir(parents=True, exist_ok=True)
@@ -284,7 +287,8 @@ if __name__ == "__main__":
                             interface="ssut{}".format(ut_index + 1),
                             access_base="169.254.{}.0/30".format(11 + ut_index),
                             execution_file=run_output / "execution.jsonl",
-                            zone_schedule=build.get("zone_handover_schedules", {}).get(ut["zone"])))
+                            zone_schedule=build.get("zone_handover_schedules", {}).get(ut["zone"]),
+                            schedule_origin_file=schedule_origin_file))
                         attachments.append((ut, attachment))
                         start_echo_client(attachment.container, ut["echo_address"])
                         threading.Thread(
@@ -293,6 +297,9 @@ if __name__ == "__main__":
                                   ut_output / "attachment-state.json",
                                   mesh[ut["ut_id"]]["links"], ut["pool"]),
                             daemon=True).start()
+                    if schedule_origin_file is not None:
+                        schedule_origin_file.write_text(
+                            json.dumps({"origin": time.monotonic()}) + "\n")
                     console.watch(runner)
                     runner.run()
                     console.finish()

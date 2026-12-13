@@ -42,7 +42,7 @@ class TerminalAttachment:
                  agent_config=None, initial_node=None, ut_pool_prefix=None,
                  extra_ground_ips=(), address_timeout=120.0, runtime_bundle=None,
                  zone=None, ut_id="ut", interface=None, access_base=None,
-                 execution_file=None, zone_schedule=None):
+                 execution_file=None, zone_schedule=None, schedule_origin_file=None):
         self.scene, self.deployment, self.plans = scene, deployment, plans
         self.output = Path(output).resolve()
         self.grounds = ground_stations
@@ -54,6 +54,7 @@ class TerminalAttachment:
         self.ut_id = ut_id
         self.zone = zone
         self.zone_schedule = list(zone_schedule or ())
+        self.schedule_origin_file = schedule_origin_file
         self.interface = interface or ("ssut" if ut_id == "ut" else "ssut" + ut_id[-1])
         self.access_network = ip_network(access_base or "169.254.254.0/30")
         self.extra_ground_ips = tuple(extra_ground_ips)
@@ -154,6 +155,8 @@ class TerminalAttachment:
                       "address_timeout": self.address_timeout,
                       "execution_file": str(self.execution_file),
                       "zone_schedule": self.zone_schedule,
+                      "schedule_origin_file": (str(self.schedule_origin_file)
+                                                 if self.schedule_origin_file else None),
                       "zone_replay": os.environ.get("SKYSEED_ZONE_SCHEDULE_REPLAY") == "1",
                       "output": str(self.output)}
             path = self.output / "terminal.json"
@@ -229,6 +232,7 @@ class Attachment:
         self.config = config
         self.changes = config["changes"]
         self.zone_schedule = list(config.get("zone_schedule") or ())
+        self.schedule_origin_file = config.get("schedule_origin_file")
         self.change_positions = {}
         self.output = Path(config["output"])
         self.interface = config.get("interface", "ssut")
@@ -524,12 +528,36 @@ class Attachment:
         self.record("schedule_readiness_timeout", node=target, timeout_s=timeout)
         return False
 
+    def _schedule_origin(self):
+        path = self.schedule_origin_file
+        if not path:
+            return time.monotonic()
+        deadline = time.monotonic() + 30.0
+        while time.monotonic() < deadline:
+            try:
+                payload = json.loads(Path(path).read_text())
+                return float(payload["origin"])
+            except (OSError, ValueError, KeyError):
+                time.sleep(0.02)
+        raise RuntimeError("schedule origin was not published: " + path)
+
     def _follow_schedule(self):
-        """Replay the zone schedule, but only attach after its route is present."""
-        origin = time.monotonic()
-        self.record("schedule_replay", events=len(self.zone_schedule),
-                    zone=self.config.get("zone"))
-        for event in sorted(self.zone_schedule, key=lambda item: (item["seconds"], item["node"])):
+        """Replay the shared zone schedule from one host-provided origin."""
+        origin = self._schedule_origin()
+        events = sorted(self.zone_schedule, key=lambda item: (item["seconds"], item["node"]))
+        self.record("schedule_replay", events=len(events),
+                    zone=self.config.get("zone"),
+                    origin=origin)
+        elapsed = time.monotonic() - origin
+        past = [event for event in events if float(event["seconds"]) <= elapsed]
+        future = [event for event in events if float(event["seconds"]) > elapsed]
+        if past:
+            target = past[-1]["node"]
+            if target != self.current and self._wait_route_ready(target):
+                self.attach(target, activated=True)
+                self.record("schedule_catchup", node=target,
+                            scheduled_s=past[-1]["seconds"])
+        for event in future:
             delay = float(event["seconds"]) - (time.monotonic() - origin)
             if delay > 0:
                 time.sleep(delay)
