@@ -532,7 +532,7 @@ class Attachment:
         path = self.schedule_origin_file
         if not path:
             return time.monotonic()
-        deadline = time.monotonic() + 30.0
+        deadline = time.monotonic() + 300.0
         while time.monotonic() < deadline:
             try:
                 payload = json.loads(Path(path).read_text())
