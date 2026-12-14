@@ -774,3 +774,47 @@ docker run --rm -i --privileged --pid host --network host \
 - 类 A 的镜像/权限/挂载需求集中在四处：**nftables**、**skyseed 依赖（或懒加载）**、**`--pid host` + caps**、**源码挂载/身份校验**。
 - 最小方案：新建 runner 镜像（python3 + skyseed 依赖 + nftables）+ 保留 `--pid host` + mount 源码 + 去掉 `--network host` 与 `/host`。
 - 备选优化：`runner/__init__` 懒加载可把 numpy 等依赖移出子进程镜像；`runner.py:358` 改为专用 runner 镜像。
+
+---
+
+## 22. P5-0 前置确认（只读，2026-12-14）
+
+### 22.1 八项结论
+
+**1. overlay 现状：MPLS 标签转发（BPF）+ 原生 IP，没有隧道。**
+`src/skyseed` 里没有 gtp / ipip / udp tunnel；数据面是 `label_forwarding.bpf.c` + `label_tables.py` 的标签规则（push / swap / pop_deliver）+ `runner/netlink.py` 的 MPLS 路由；UT 侧 `ut/build.py` 打开 `net.mpls.platform_labels`。→ P5-3 **不存在"overlay 端点固定"这个选项**，per-flow 只能做"流分类 + 转发选择"：conntrack mark + 策略路由，或按流下发 MPLS 标签。这是 P5-3 的实现路径依据。
+
+**2. 候选 GS 选择逻辑：按 zone 到 GS 的大圆距离取最近 3 个，静态。**
+`routing_model.py:82`：`closest = sorted(grounds, key=distance_key)[:ground_stations_per_zone]`，`ground_stations_per_zone = ANCHORS_PER_ZONE = 3`（simu.py:21）。候选集**不是** feeder 拓扑，是坐标就近；集合在规划期稳定。serving 卫星的可达 GS 链接数由 link plan 按可见性逐时刻决定，**不是固定 3–4 条**（会随轨道变化）。bootstrap 时 ut1：serving `s5-orbit-003-satellite-0007`、anchor `ba263972df57`、feeder 距离 664,911.3 m。
+
+**3. "最近 GS" 序表数据：源齐了，但序表还没生成。**
+- `bootstrap.py:114-116` 已有 `anchor_gs`、`anchor_elevation_deg`、`feeder_distance_m`、`gs_control`（`bootstrap.json` 实测存在）。
+- `link_candidate_model.py:167-173` 已有每个候选链路的 `propagation_delay_s = distance / c`。
+- `physical_results.py` 已保存 `LinkCandidate`。
+- **缺口**：目前只给"选中的那个 anchor"存了一条；按 serving 卫星的"候选 GS 有序表"尚未生成，manifest 里没有该字段（manifest ut 只有 `anchor_gs`、`satellites`、`service_address` 等）。P5-1/P5-2 需要从这些现有候选生成序表，数据源齐全，不需要新造数据。
+
+**4. 多 GS 回程解法：推荐"各 GS 各自路由到 UT（分发 /32 可达性）"。**
+本实验拓扑里 GS 之间没有直连链路（GS 只连卫星 + 自己的 access 网络）。"归属 anchor 中转"需要 GS↔GS 路径或两次卫星跳，回程绕路且脆弱；"分发"利用现有 GS↔卫星链路，切换时只更新受影响 (UT, GS) 的前缀规则（20 UT × 3 GS = 60 条/批）。→ **选分发方案**。
+
+**5. 端口/地址策略：推荐"每 GS 独立出口 IP"。**
+现状就是每 GS 自己的 access 出口（`oifname "access10" masquerade`，出口地址 10.150.10.254）；32 个 GS 就 32 个地址，消耗可忽略。"共享 IP + 端口段"需要中心分配器与共享 L2，本实验没有 → 不选。
+
+**6. 切换时 GS 不可达的语义：流断开、重连后按新序表重选。**
+per-flow 固定后，新 serving 卫星若不再连该流所选 GS，该流不可用 → 断开连接；重连后首包按新序表选 GS。**不做 anchor 兜底**（那等于把方案 4 的绕路塞回来）。→ **v9.3 的 0 reconnect 验收不适用于多 GS**；P5-4 重新定义：存活流保持 affinity，断开流允许 reconnect 并重选。
+
+**7. UT 单 IP：确认单 IP。**
+各 GS 各自 NAT，回程回到各自 GS，再由该 GS 的 /32 路由送往 serving 卫星；UT 不需要多地址。与之前倾向一致。
+
+**8. 注册协议可扩展。**
+`protocol.py` 的 `decode()` 只检查 `REQUIRED_PAYLOAD`（OFFER 必需 `session`、`service_address`），**多余字段不被拒绝**；可在 OFFER 增加 `candidates`（有序列表：gs_id、feeder 延迟/距离）。需要同步改 `gs_service._reply`、`ut_client.on_offer` 与 `tests/ut/test_protocol.py`；其它消费方只有 ut_client（`sat_agent` 只转发，不解析该字段）。
+
+### 22.2 "最近"策略（已定稿，不再讨论，P5-0 复核一致）
+
+候选集 = 当前 serving 卫星直连的 GS；排序键 = feeder 延迟（`feeder_distance_m / c`）取最小；bootstrap 期静态算好、按卫星写入 manifest；UT 新连接首包查表，流内固定，零探测；切换只换行不重算。局限照旧（bootstrap 时刻冻结，600 s 窗口内会漂移；按 27 个切换点重算留待以后）。
+
+### 22.3 P5-1 改动范围（下一阶段执行）
+
+1. `TerminalRoutingModel._prepare_scene`：有 UT 的 zone 不再锁单 anchor；候选取自 `ANCHORS_PER_ZONE=3`（zone 最近 3 GS）。
+2. 生成"serving 卫星 → 有序 GS 表"（从现有 `LinkCandidate.propagation_delay_s` 汇总）并写入 manifest 新字段；UT 归属 anchor 仍取其一。
+3. **先不改数据面**：规划层只新增候选/序表数据；在开关下保持单 anchor 路径不变（v9.3 行为不变）。
+4. 验收：重生成 20 UT 场景，zone 有 3 个候选 GS、UT 归属 anchor 是候选之一、manifest 含序表；数据面路径与 v9.3 单 anchor 一致。
