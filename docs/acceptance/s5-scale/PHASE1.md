@@ -611,3 +611,50 @@ zone → 前缀的映射取自终端的地址/池；每 UT 一个 `/24` 时，zo
   1. zone 端点解析到**独立的 /24**（与终端地址解耦），per-UT 规则保持 `/32`；
   2. 或在 routing.py 里检测"该 zone 规则已经覆盖这个 /32"并跳过重复的 per-UT 规则（需要拿到 zone→prefix 的解析结果）。
 - 地址容量：改成全局 /32 后 `/16` 有 65,536 个租约（千级够用，不用扩 /13）；当前每 /24 分配池方案千级需要把池扩到 `/14`。
+
+---
+
+## 18. 收尾验证（2026-12-14 晚）
+
+### 18.1 conntrack 快照（v9.3 NAT 补丁验证）
+
+抓取方式：privileged 探针容器 `s5-scale-probe:latest` + `nsenter -t <anchor pid> -n`（宿主上直接 `nsenter` 会 `Permission denied`，之前的空快照就是这个原因）。
+
+锚点 netns 里 nft 规则与 conntrack 实例：
+
+```text
+table ip skyseed { chain postrouting { type nat hook postrouting priority srcnat; oifname "access10" masquerade } }
+
+ESTABLISHED src=198.19.1.10 dst=10.150.10.10 sport=45660 dport=9000 -> src=10.150.10.10 dst=10.150.10.254 sport=9000 dport=45660 [ASSURED]
+ESTABLISHED src=198.19.3.10 dst=10.150.10.10 sport=52718 dport=9000 -> src=10.150.10.10 dst=10.150.10.254 sport=9000 dport=52718 [ASSURED]
+SYN_RECV    src=169.254.11.2 dst=10.150.10.10 sport=50638 dport=9000 -> ...
+```
+
+结论：
+
+1. **NAT 生效且是单出口多路复用**：不同 UT（`198.19.1.10`、`198.19.3.10`）经同一个 `10.150.10.254` 出网，靠**源端口**（45660 / 52718）区分，无串扰；条目数与连接数一致。
+2. **换星不碰 conntrack**：采样窗口内同一 5-tuple 的 ESTABLISHED 条目持续存在、timer 保持刷新（431999 未回落），服务卫星的变化只走路由；20 UT/600 s 的 `reconnects=0` 也印证切换不会重建 NAT 状态（若 conntrack 被清，TCP 连接必然中断并重连）。证据等级：强间接（采样窗口内没有跨到切换瞬间）。
+3. 附注：`169.254.11.2` 的 SYN_RECV 是 UT 在业务地址生效前用 access 地址发起的连接尝试，与 link-local 注册路径一致。
+
+### 18.2 千级阻塞（只记录，待评估）
+
+| 项 | 20 UT 实测 | 1000 UT 外推 | 待评估内容 |
+|---|---|---|---|
+| bpf.plan 条目 | 77.5 MB / 97,364 个 /32 | ~5M 条目，数 GB | BPF map 容量、加载时间、内存、查表性能——**可能是比地址更早的墙** |
+| mesh 链路 | 560 条（28/UT，O(n)） | ~28,000 条 | 建链时间；`/30` 地址段是否够（28,000 个 /30 ≈ 112,000 地址） |
+| 启动时序 | 5.58 s/UT（串行） | ~1.5 h | P1 的 100 ms 目标只在 20 UT 验证过；千级需分批/并行启动策略 |
+
+三条都标记 **待评估，不实现**；等 P3 收口后的下一阶段再排。
+
+### 18.3 锚点镜像包列表（只确认，不改）
+
+- `runtime.DEFAULT_PACKAGES = (python3-minimal, iputils-ping, iptables)`，由 `emu.py` 对**所有节点**调用 `install_agent_runtime(node)`（第 56、91 行），没有按节点类型区分。
+- 回滚 nftables 包改动后，运行中的执行器容器 `nft -f -` 仍返回 rc=0，锚点 netns 能列出 `table ip skyseed`，说明 **nft 可用**；但直接 `docker run --entrypoint nft skyseed-build:<tag>` 报 `executable file not found`——基础镜像本身不含 nft，实际运行用的是另一个镜像变体。
+- **千级前确认**：锚点镜像的包清单来源（是否需要为锚点单独加 nftables / conntrack 工具），以及执行器容器与锚点容器是否同一镜像。本轮不改镜像。
+
+### 18.4 明确不做（避免下轮误启动）
+
+1. 全局 `/32` 池：**暂停**，保持 `/24` 分配池 + `/32` 路由 + nft NAT 的 v9.3 状态；规划层二选一分析见 §17，不实现。
+2. P5 前置（解锁 zone 单 anchor 锁定）：不属于本轮，P5 时一起做。
+3. 千级阻塞三项：只文档化，不评估不实现。
+4. 锚点镜像分装：只确认现状，不改镜像。
