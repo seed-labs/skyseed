@@ -15,15 +15,22 @@ class CommandChannel:
     def __init__(self, image, backend, program, diagnostics):
         self.name = "skyseed-runner-" + uuid.uuid4().hex[:12]
         self.diagnostics = Path(diagnostics).open("w")
+        # Pin the child to the parent's checkout: without this the chrooted
+        # interpreter resolves the installed package instead of the worktree.
+        import skyseed
+        source_root = Path(skyseed.__file__).resolve().parents[1]
         command = ["docker", "run", "--rm", "-i", "--privileged", "--pid", "host", "--network", "host",
+                   "--env", "PYTHONPATH={}".format(source_root),
                    "--mount", "type=bind,source=/,target=/host,readonly", "--name", self.name,
                    "--label", "skyseed.runner=" + self.name, "--entrypoint", "/usr/sbin/chroot", image,
                    "/host", sys.executable, "-m", "skyseed.runner.execution_process"]
         self.process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                         stderr=self.diagnostics, text=True, bufsize=1, start_new_session=True)
         try:
-            self.request("open", backend=backend,
-                         program=base64.b64encode(program).decode() if program else None)
+            response = self.request("open", backend=backend,
+                                    program=base64.b64encode(program).decode() if program else None)
+            assert_same_source((response.get("result") or {}).get("source"),
+                               Path(skyseed.__file__).resolve())
         except BaseException as error:
             try:
                 self.close()
@@ -53,6 +60,27 @@ class CommandChannel:
             self.diagnostics.close()
 
 
+def _source_file():
+    import skyseed
+    return str(Path(skyseed.__file__).resolve())
+
+
+def assert_same_source(child_source, parent_source):
+    """The child must import the same `skyseed` package as its parent.
+
+    The private process is spawned through `chroot /host <venv-python> -m ...`;
+    without an explicit PYTHONPATH it resolves whatever the interpreter has
+    installed, which may be a different checkout than the one the parent runs.
+    That mismatch is silent and makes executor edits appear to do nothing.
+    """
+    if not child_source:
+        return
+    if str(child_source) != str(parent_source):
+        raise RuntimeError(
+            "execution process imported {} but the runner imported {}; "
+            "point PYTHONPATH at the active checkout".format(child_source, parent_source))
+
+
 def main():
     from .instruction_executor import InstructionExecutor
 
@@ -73,6 +101,7 @@ def main():
                 if command == "open":
                     program = base64.b64decode(request["program"]) if request.get("program") else None
                     network = InstructionExecutor(request["backend"], program)
+                    result = {"source": _source_file()}
                 elif command == "nodes":
                     network.add_nodes(request["targets"])
                 elif command == "prefixes":
