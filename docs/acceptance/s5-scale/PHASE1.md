@@ -716,3 +716,15 @@ docker run --rm -i --privileged --pid host --network host \
 4. 权限：先 `--privileged --pid host` 跑通，再实测收紧到 cap 集；去掉 `--network host`。
 5. 用单 UT 验证运行、再 20 UT 回归对比 v9.3（132575 / 0 reconnect / max=1）。
 6. 验证通过后才把默认切到容器化，旧路径留作 fallback。
+
+---
+
+## 20. `response["error"]` 防御性检查：状态确认（2026-12-14）
+
+结论：**已实现，不存在 deferred 项**；该检查早于本次根因修复，`_execute_links` 不需要重复加。
+
+- 子进程 `main()` 捕获全部异常，写入 `{"error": traceback.format_exc()}`（`execution_process.py:135-136`）。
+- 父进程 `CommandChannel.request()`：子进程退出抛 `RuntimeError("Runner helper exited…")`，响应含 `error` 抛 `RuntimeError(response["error"])`（`execution_process.py:44-49`）。
+- `_execute_links` 的 `self._channel.request("apply", …)`（`runner.py:412`）因此会自动抛出，`response["error"]` 在通道层已处理。
+- 定性更正已在 §12 记录：本次根因是**子进程加载了另一份 checkout**（PYTHONPATH），不是"错误被静默吞掉"。
+- 可选增强（非阻塞、未做）：`RuntimeError` 消息里带上命令名与目标，便于定位；不影响正确性。
