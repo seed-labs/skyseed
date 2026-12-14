@@ -2,7 +2,8 @@
 
 日期：2026-12-14  
 当前分支：`s5-p3-slash32` @ `3cfe79b`  
-用途：新会话/评审快速了解已交付内容；与 `S5-HANDOFF.md`、`S5-P1-PHASE1.md` 配套。
+用途：新会话/评审快速了解已交付内容；与 `S5-HANDOFF.md`、`S5-P1-PHASE1.md` 配套。  
+读者：**内部成果清单（附录）**；对外请看 `docs/acceptance/s5-scale/README.md`。
 
 ---
 
