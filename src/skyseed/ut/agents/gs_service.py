@@ -17,6 +17,7 @@ from __future__ import annotations
 import argparse
 import ipaddress
 import json
+import os
 import subprocess
 import sys
 import time
@@ -58,7 +59,8 @@ class GSService:
         so single-terminal scenarios keep working unchanged.
         """
         explicit = self.config.get("service_addresses", {})
-        if ut in explicit:
+        dynamic = os.environ.get("SKYSEED_DYNAMIC_ADDRESS") == "1"
+        if ut in explicit and not dynamic:
             # A per-UT static address must stay inside that UT's manifest pool.
             address = explicit[ut]
             self.leases[ut] = address
@@ -70,7 +72,9 @@ class GSService:
             return explicit[ut]
         if ut in self.leases:
             return self.leases[ut]
-        network = ipaddress.IPv4Network(pool["prefix"], strict=False)
+        own = (self.config.get("service_pools") or {}).get(ut)
+        prefix = own or pool["prefix"]
+        network = ipaddress.IPv4Network(prefix, strict=False)
         first = int(pool.get("first", 10))
         last = int(pool.get("last", 250))
         held = set(self.leases.values())

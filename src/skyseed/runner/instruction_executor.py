@@ -1,3 +1,4 @@
+import sys
 """Runtime namespace resources and the physical instruction interpreter."""
 import ctypes
 import errno
@@ -171,6 +172,35 @@ class InstructionExecutor:
         else:
             raise ValueError(f"unsupported physical instruction: {opcode}")
 
+    def _apply_nft(self, node, parameters):
+        """One nftables masquerade per egress interface.
+
+        ``masquerade`` needs no map and no egress address, so the plan record
+        (source prefix + egress) is enough; the rule is idempotent because the
+        table is replaced as a whole.
+        """
+        egress = parameters["egress"]
+        script = (
+            "table ip skyseed {\n"
+            "  chain postrouting {\n"
+            "    type nat hook postrouting priority srcnat; policy accept;\n"
+            '    oifname "%s" masquerade\n'
+            "  }\n"
+            "}\n" % egress
+        )
+        original = os.open("/proc/self/ns/net", os.O_RDONLY)
+        try:
+            _setns(node["namespace"])
+            subprocess.run(["nft", "delete", "table", "ip", "skyseed"], capture_output=True)
+            result = subprocess.run(["nft", "-f", "-"], input=script, text=True,
+                                    capture_output=True)
+            if result.returncode != 0:
+                raise RuntimeError("nat.nft failed for {}: {}".format(
+                    egress, (result.stderr or result.stdout).strip()))
+        finally:
+            _setns(original)
+            os.close(original)
+
     def _apply_nat(self, node, parameters):
         """Install an idempotent MASQUERADE rule in the node's namespace.
 
@@ -182,6 +212,9 @@ class InstructionExecutor:
         backend it wants and legacy is the default.
         """
         source, egress = parameters["source"], parameters["egress"]
+        if parameters.get("backend") == "nft":
+            self._apply_nft(node, parameters)
+            return
         binary = "iptables-legacy" if parameters.get("backend", "legacy") == "legacy" else "iptables"
         check = [binary, "-t", "nat", "-C", "POSTROUTING", "-s", source, "-o", egress, "-j", "MASQUERADE"]
         original = os.open("/proc/self/ns/net", os.O_RDONLY)

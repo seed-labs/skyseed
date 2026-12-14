@@ -134,16 +134,28 @@ if __name__ == "__main__":
     print("[4/5] Compiling and saving BPF plans...", flush=True)
     # One translation point per UT anchor; the UT's /24 is the source pool.
     stations = [station.node_id for station in scene.get_ground_stations()]
-    nat = []
-    for ut in uts:
-        anchor = ut["anchor_gs"]
-        source = ut["pool"]
-        if NAT_PREFIX and len(uts) == 1:
-            source = NAT_PREFIX
-        egress = NAT_EGRESS or "access{}".format(stations.index(anchor))
-        nat.append({"node": anchor, "source": source, "egress": egress,
-                    "backend": NAT_BACKEND})
-    nat = tuple(nat)
+    if os.environ.get("SKYSEED_ADDRESS_MODE") == "slash32":
+        # One masquerade per anchor egress: a thousand terminals then cost one
+        # nft rule instead of a thousand iptables rules.
+        anchors = []
+        for ut in uts:
+            if ut["anchor_gs"] not in anchors:
+                anchors.append(ut["anchor_gs"])
+        nat = tuple({"node": anchor,
+                     "source": os.environ.get("SKYSEED_ADDRESS_POOL", "198.19.0.0/16"),
+                     "egress": NAT_EGRESS or "access{}".format(stations.index(anchor)),
+                     "backend": "nft"} for anchor in anchors)
+    else:
+        nat = []
+        for ut in uts:
+            anchor = ut["anchor_gs"]
+            source = ut["pool"]
+            if NAT_PREFIX and len(uts) == 1:
+                source = NAT_PREFIX
+            egress = NAT_EGRESS or "access{}".format(stations.index(anchor))
+            nat.append({"node": anchor, "source": source, "egress": egress,
+                        "backend": NAT_BACKEND})
+        nat = tuple(nat)
     compiler = PlanCompiler(output / "seed/deployment", forwarding_backend="bpf",
                             nat_translations=nat)
     compiled = compiler.compile_plans(link_plans=link.execution_plans, route_plans=network.delivery_plans)

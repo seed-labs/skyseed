@@ -1,3 +1,4 @@
+import os
 """Map every terminal's leased pool onto its own anchor's label path."""
 from types import MappingProxyType
 
@@ -41,8 +42,10 @@ class TerminalRoutingModel(GroundStationZoneRoutingModel):
         experiment = scene.data["experiment"]
         uts = experiment.get("uts")
         if uts:
+            slash32 = os.environ.get("SKYSEED_ADDRESS_MODE") == "slash32"
             entries = [(ut.get("anchor_gs"), ut["zone"],
-                        ut.get("pool") or (ut.get("service_address", "192.0.2.10") + "/32"))
+                        (ut.get("service_address", "192.0.2.10") + "/32") if slash32
+                        else (ut.get("pool") or (ut.get("service_address", "192.0.2.10") + "/32")))
                        for ut in uts]
         else:
             # Legacy single-UT scene: classify the one pool at every associated

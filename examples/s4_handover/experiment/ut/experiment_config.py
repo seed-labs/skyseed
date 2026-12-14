@@ -61,19 +61,26 @@ def load_experiment_config(path=None):
     if not shells or any(item not in {"S1", "S2", "S3", "S4", "S5"} for item in shells):
         raise ValueError(f"constellation must contain S1-S5, got {constellation!r}")
     num_uts = int(data["num_uts"])
-    if not 1 <= num_uts <= 20:
-        raise ValueError("num_uts must be between 1 and 8")
     pool = ipaddress.ip_network(str(data["ut_pool"]), strict=False)
     if pool.prefixlen > 24:
         raise ValueError("ut_pool must be at least a /24")
+    # One /24 per terminal.  ``192.0.2.0/22`` conventionally means four /24s
+    # *starting at* 192.0.2.0, so the capacity is the prefix size, not what the
+    # normalised network would cover.
+    capacity = 1 << max(0, 24 - pool.prefixlen)
+    if not 1 <= num_uts <= capacity:
+        raise ValueError(
+            "num_uts must be between 1 and {} (ut_pool {} provides {} terminal /24s)".format(
+                capacity, data["ut_pool"], capacity))
     # ``192.0.2.0/22`` is conventionally written from the first terminal /24,
-    # so carve consecutive /24s from that literal start rather than from the
-    # normalized network address (which would be 192.0.0.0/22).
+    # so consecutive /24s are carved from that literal start rather than from
+    # the normalised network address (which would be 192.0.0.0/22).
     start = ipaddress.ip_address(str(data["ut_pool"]).split("/")[0])
     if int(start) % 256:
         raise ValueError("ut_pool must start on a /24 boundary")
     subnets = [ipaddress.ip_network("{}/24".format(start + index * 256))
                for index in range(num_uts)]
+
 
     locations = data.get("locations")
     if not locations:

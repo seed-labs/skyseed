@@ -64,8 +64,22 @@ def minimal_scene(scene, *, satellite=None, ground_station=None):
 def _ut_entries(config, scene, count):
     entries = []
     pools = config["ut_pools"][:count]
+    # ``SKYSEED_ADDRESS_MODE=slash32``: take every terminal address from one
+    # global pool instead of one scattered /24 per terminal.  Each terminal
+    # still owns a /24 for now (the per-/24 routes and NAT rules depend on it);
+    # collapsing those to /32 host routes is the next, coupled step.
+    slash32 = os.environ.get("SKYSEED_ADDRESS_MODE") == "slash32"
+    global_pool = ipaddress.ip_network(
+        os.environ.get("SKYSEED_ADDRESS_POOL", "198.19.0.0/16"), strict=False)
     for index, (latitude, longitude) in enumerate(config["locations"][:count]):
         pool = ipaddress.ip_network(pools[index])
+        if slash32:
+            base = int(global_pool.network_address) + index * 256
+            if base + 255 > int(global_pool.broadcast_address):
+                raise ValueError(
+                    "global address pool {} cannot hold {} terminal /24s".format(
+                        global_pool, count))
+            pool = ipaddress.ip_network("{}/24".format(ipaddress.ip_address(base)))
         ut_id = "ut" if count == 1 else "ut{}".format(index + 1)
         zone = containing_zone(scene, latitude, longitude)
         entries.append({

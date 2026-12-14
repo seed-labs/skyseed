@@ -5,6 +5,7 @@ module only turns those facts into the JSON documents the three agents read;
 nothing here is baked into an image.
 """
 from __future__ import annotations
+import os
 
 import json
 import secrets
@@ -264,11 +265,24 @@ def full_configs(scene, output: Path):
                        if anchored else "0.0.0.0",
                        "nat_source": primary["pool"]},
             "initial_satellite": primary["initial_satellite"],
-            "service_addresses": {ut["ut_id"]: ut["service_address"] for _i, ut in anchored}
+            "service_addresses": {ut["ut_id"]: ut["service_address"] for _i, ut in anchored},
+            "service_pools": {ut["ut_id"]: ut["pool"] for _i, ut in anchored}
             or {uts[0]["ut_id"]: uts[0]["service_address"]},
             "satellites": table,
             "address_pool": {"prefix": primary["pool"], "first": 10, "last": 250},
         }
+
+    if os.environ.get("SKYSEED_ADDRESS_MODE") == "slash32":
+        # The address is dynamic, but it must stay inside the terminal's own
+        # carved /24: older pool-based routing rules match that /24, and giving
+        # every terminal an address from the same /24 would let the first
+        # terminal's rule capture all of them.  NAT and the push rules are /32.
+        for ground, configuration in ground_configs.items():
+            configuration["address_pool"] = {
+                "prefix": os.environ.get("SKYSEED_ADDRESS_POOL", "198.19.0.0/16"),
+                "first": 10, "last": 250}
+            configuration["service_addresses"] = {}
+            configuration["service_pools"] = dict(configuration.get("service_pools") or {})
 
     station_ids = [station.node_id for station in scene.get_ground_stations()]
     manifest_uts = []
