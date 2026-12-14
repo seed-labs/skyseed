@@ -571,3 +571,43 @@ v9.3 需要 `SKYSEED_ADDRESS_MODE=slash32` 等环境（见 §11 命令）；对�
 - P2 邻居表触发条件（>200 UT / overflow 日志 / 20 UT 局部触发）——已写 §4，暂缓。
 - 多 GS 回程与 per-flow GS（P5 主体）。
 - 千级阻塞类（Mesh 增长模型、多 anchor 分摊、1000 条 /32 路由评估）——后续评估。
+
+---
+
+## 17. 全局 `/32` 租约池：设计已定，实现被规划层挡住（2026-12-14）
+
+### 17.1 两个设计决策（已定，写入先于实现）
+
+**lease 持久化：确定性映射，不落盘。**
+UT 地址 = 全局池第 k 个"可选主机"（末字节 10–250），k = 该 UT 在锚点 `lease_order`（manifest 顺序）里的位置。重启后同一 `ut_id` 重算出同一地址，不需要租约文件；`lease_order` 本身就是持久化的。
+
+**并发/分片：单线程串行，预留分片接口。**
+GSService 单事件循环处理消息，`allocate()` 天然串行，当前无需锁；千级多锚点时按 anchor 预分段是自然的演进方向，`lease_order` 接口不用改。
+
+### 17.2 改动已完成四块，但 simu 编译失败
+
+已改：`scene.py`（地址取全局池第 k 个主机、`pool` 用地址所在 /24）、`node_configs.py`（`service_pools` 清空、加 `lease_order`）、`gs_service.allocate()`（按 `lease_order` 取第 k 个）、`experiment_config.py`（slash32 容量 = 地址池 /24 数 × 241）。
+
+`simu` 在编译 BPF 计划时报：
+
+```text
+ValueError: different logical rules compile to the same match at starlink-gateway-…:
+('prefix', '198.19.0.13/32');
+previous=('destination', 'endpoint', 'zone-b15-c018') incoming=('destination', 'prefix', '198.19.0.13/32')
+```
+
+含义：**zone 端点**解析出来的前缀就是该 zone 里终端的地址 `/32`，与 routing.py 为同一终端加的 `/32` push 规则撞在同一个 match 上（两条逻辑规则不同，编译器拒绝）。
+
+### 17.3 为什么"每 UT 一个 /24"能工作
+
+zone → 前缀的映射取自终端的地址/池；每 UT 一个 `/24` 时，zone 规则落到一个**独有的 /24**，而我们的 per-UT push 规则是 `/32`，两者不冲突。一旦所有地址落进同一个 `/24`，zone 规则（endpoint）与 per-UT 规则（prefix）就会指向同一个 `/32`。
+
+顺带修正 16:47 那次失败的归因：不是"路由按 /24"，而是**计划地址与租约不一致**——计划里还是每 UT `/24` 的 `.10`（`198.19.0.10/.1.10/…`），GS 却从全局池顺序发 `.10/.11/.12…`，于是只有 ut1 的地址对得上。
+
+### 17.4 结论与后续
+
+- 本轮**不落地**全局 `/32` 池，`v9.3-s5-20ut-slash32`（每 UT 一个 /24 分配池 + /32 路由/NAT）仍是有效基准；相关未提交改动已全部回滚。
+- 要落地需要规划层改动（二选一）：
+  1. zone 端点解析到**独立的 /24**（与终端地址解耦），per-UT 规则保持 `/32`；
+  2. 或在 routing.py 里检测"该 zone 规则已经覆盖这个 /32"并跳过重复的 per-UT 规则（需要拿到 zone→prefix 的解析结果）。
+- 地址容量：改成全局 /32 后 `/16` 有 65,536 个租约（千级够用，不用扩 /13）；当前每 /24 分配池方案千级需要把池扩到 `/14`。
