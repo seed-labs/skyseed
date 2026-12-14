@@ -1,0 +1,573 @@
+# S5 千级 UT — PHASE 1：宿主机 helper 全流程编排（容器内零运行时注入）
+
+日期：2026-12-13  
+前置：`S5-SCALE-NAT-IPAM.md`（1000 UT 数据面原型结论）  
+状态：P1 启动；P2 暂缓（触发条件见 §4）；P3 在 P1 之后
+
+**验证规模上限：20 UT（2026-12-13 定）。** 50 UT 及以上的真实运行不做——一次 50 UT 尝试在 28/50 处停滞，代价过高、收益低；千级只做离线规划、netns 合成实验与容器生命周期标定。
+
+---
+
+## 0. 验收结论（2026-12-13）
+
+**P1 按"零运行时注入"验收通过，性能目标不再追。** 用户决定：200 ms/UT 的目标从 P1 验收中移除（保留为远期参考），P1 的验收标准就是 §1 的三条零注入判定 + §5 的 20 UT 回归。
+
+已达成并留证：
+
+- 启动流程无 `docker cp` / `docker exec` 注入；容器内进程全部来自镜像（`/etc/ut/agent.json`、`/tmp/echo_client.py` 均不存在）；
+- 20 UT 回归（`run-20261213-205841`，rc=0）：`all_registered=True`、`all_attached=True`、`no_terminal_pool_on_server=True`、`max_consecutive_timeouts=1`、`total_echoes=130620`、逐 UT 单调无异常；
+- 相邻 UT 挂接间隔 7.44 s（v9.2）→ **5.58 s**（P1），属于附带收益，不作为验收线。
+
+后续不再在 P1 上做性能剖析。
+
+---
+
+## 0.1 目标（定死）
+
+**P1 结束时，启动流程里不存在"往容器里塞东西"的动作。**
+
+判定标准（验收时逐条 grep/检查）：
+
+1. 启动流程（`run_multi.py` 及其调用链）grep 不到 `docker cp` 注入 agent、`docker exec` 注入配置/启动 agent 的调用；
+2. 容器内 `ps` 看到的进程全部来自镜像（镜像 Dockerfile 里 `COPY`/`ENTRYPOINT` 定义），没有"运行动作时才出现"的组件；
+3. echo server 在构建期烘焙进镜像，由宿主机 helper 触发启动。
+
+满足则为**情况 A（完全体）**；若某环节必须容器内执行，则该组件烘焙进镜像（**情况 B**），并在本文档写明"哪个环节必须容器内、为什么"。
+
+### 情况 A 的分工
+
+| 职责 | 执行方 | 手段 |
+|---|---|---|
+| 建 veth、配地址、装 NAT | 宿主机 helper | Docker API / `nsenter` |
+| 启动 echo | 宿主机 helper | 触发镜像内 entrypoint，不 `docker cp` |
+| 启动/停止流量 | 共享文件 / 信号 / anchor 代理 | 非 per-UT `exec` |
+| 容器创建 | 宿主机 helper | Docker API，批量/并发 |
+| 容器内进程 | 镜像自带 | 无运行时注入 |
+
+---
+
+## 2. P1 范围（不变）
+
+1. **批量建链**：常驻 helper 批量建 veth + 配址 + 装 NAT，替换"每 UT 一个 helper 串行"。
+2. **echo 并发启动 / 共享 echo origin**：消除 ut1→ut20 差 141 s 的串行启动。
+   注意：这会改变 echo 观测窗口，`total_echoes` **不能**直接和 v9.2 的 128126 比，必须用 echoes/duration 归一化。
+3. **echo 烘焙进镜像**：`s5-node-test` Dockerfile `COPY` echo server；启动由 helper 触发。
+4. **控制通道非 exec**：启动/停止指令走共享文件 / 信号 / anchor 代理。
+5. **目标值**：7.4 s/UT → 原定 100 ms 以下；50 UT 标定结果见 §6，目标口径需按标定修正。
+
+---
+
+## 3. P1 与 P3 的分工
+
+| | P1 | P3 |
+|---|---|---|
+| 解决什么 | **注入动作** | **启动时序依赖** |
+| 手段 | echo 烘焙、控制通道非 exec、helper 批量编排 | link-local 注册：UT 启动即可发注册，不等业务 IP，地址分配回归信令 |
+| 容器内组件 | 可能仍有镜像自带的"感知地址就绪"组件（情况 B 时） | 连"感知地址就绪"的组件都不需要 |
+| 依赖关系 | 不依赖 P3 | 在 P1 之后做 |
+
+结论：
+
+- P1 做完，若 helper 能替代启动时序桥接（情况 A），不需要任何 agent；若不能（情况 B），agent 改镜像自带，"注入动作"仍然消失。
+- P3 做完，镜像自带的启动时序桥接组件也不必要。
+- 两者不是同一件事，验收时分开验：P1 验"无注入"，P3 验"UT 不等地址即可注册"。
+
+---
+
+## 4. P2 暂缓项（不关闭）
+
+20 UT 远低于邻居表 ~512 上限，P2 当前无感，**暂缓**。
+
+**触发条件（任一满足即启动 P2）：**
+
+1. UT 数 > 200；
+2. 出现 `neighbor table overflow` 内核日志；
+3. P1 批量建链并发度高，20 UT 规模下就出现 overflow（属局部压力，不是全局上限）。
+
+**P2 内容（不变）：**
+
+- UT 侧：确认 `attachment.py:399` 的既有静态邻居设计没有被批量建链绕过；
+- 锚点侧：**新增**静态邻居（原型实测只做一侧 5 次失败 2 次，必须两侧）；
+- 备选：部署环境放开 `net.ipv4.neigh.default.gc_thresh3 ≥ 2×UT 数`（本容器镜像的 `/proc/sys/net/ipv4/neigh/` 未暴露该 knob，需换运行环境验证）。
+
+---
+
+## 5. 验收与回归
+
+### 5.1 功能回归（5 / 10 / 20 UT）
+
+- 0 reconnect、`max_consecutive_timeouts = 1` 保持；
+- `total_echoes` 用 **echoes/duration**（应 ≈ 10.0/s）与 v9.2 对比，不直接比总数；
+- 逐 UT 无异常低值（v9.2 的 20 UT 梯度来自串行启动，P1 后梯度应显著变小或消失，这本身是 P1 生效的证据）。
+
+### 5.2 零注入验证
+
+```bash
+# 1) 启动流程不得出现注入型 docker cp / docker exec
+grep -rn "docker.*cp\|exec.*agent.json\|exec.*-d" examples/s4_handover/run_multi.py \
+  examples/s4_handover/experiment/ut/attachment.py
+
+# 2) 容器内进程必须全部来自镜像
+docker exec <ut-container> ps -ef   # 期望：镜像 entrypoint + 镜像自带组件
+```
+
+### 5.3 标定（不跑 50 UT）
+
+真实链路成本用 **20 UT** 运行 + 容器生命周期微基准标定，见 §6；不为了标定起 50 UT。
+
+### 5.4 运行期观察
+
+20 UT 规模下留意 `neighbor table overflow`；P1 并发度高时可能在 20 UT 就局部触发，出现即提前评估 P2。
+
+---
+
+## 6. 成本标定（2026-12-13，20 UT 口径）
+
+### 6.1 纯容器成本（微基准，`s5-node-test` 镜像，非 UT 运行）
+
+| 阶段 | 50 路并发 | 串行 |
+|---|---:|---:|
+| `docker create` | **74.9 ms/个** | – |
+| `docker start` | **86.2 ms/个** | – |
+| `docker rm -f` | 31.7 ms/个 | – |
+| `docker run`（create+start+rm） | 198.3 ms/个（20 路并发） | **588.7 ms/个** |
+
+结论：容器生命周期本身就有 ~160 ms/UT 的地板（create + start，即使全并发），与建链工作（netns 实测 6–9 ms）不在一个量级。
+
+### 6.2 真实 20 UT 流水线的时间分解（`run-20261213-134701`）
+
+按 `attachment.jsonl` 的 monotonic 与 echo 客户端启动记录拆解：
+
+| 指标 | 数值 |
+|---|---:|
+| 相邻 UT 挂接间隔（串行流水线） | **7.44 s/UT**（141.3 s / 19 个间隔） |
+| 单 UT 内：prepared → 地址租约 | 0.61 s（max 0.80 s） |
+| 单 UT 内：prepared → echo 启动 | 0.11 s |
+| 因此：docker CLI / 容器编排开销 | **≈ 6.7 s/UT** |
+
+即 7.44 s 里只有约 0.7 s 是"建链 + 等地址"，其余全是 docker CLI 往返与容器编排——这正是 P1 要消掉的部分。
+
+### 6.3 被终止的 50 UT 尝试（记录，不作标定）
+
+50 UT 真实运行（254 节点）在 28/50 处停滞：前 25 个挂接平均 4.69 s/UT，之后明显变慢；未定位原因，按"上限 20 UT"的决定终止，产物已清理（仅保留 `s5-scale/results/50ut-aborted/run50.log`）。它只说明一件事：50 UT 的编排在当前实现下不稳定，不适合作为验证规模。
+
+### 6.4 重新标定的 P1 目标
+
+- 现状：**7.44 s/UT**（20 UT 实测），其中 ≈ 0.7 s 是真实建链/地址，≈ 6.7 s 是编排开销；
+- 容器模型的现实目标：**≤ 200 ms/UT**（并行 create + start ≈ 161 ms + 建链 6–9 ms），比现状快 ~37×；
+- 若要压到 **< 100 ms/UT**，只有两条路：预创建容器池（运行前批量 create，运行时只 start + 建链 ≈ 95 ms），或 UT 不用容器（netns/进程，建链 6–9 ms）；
+- 原定"100 ms 以下"作为**冲刺目标**保留，验收以 **200 ms/UT** 为通过线。
+
+---
+
+## 7. 当前状态
+
+| 项 | 状态 |
+|---|---|
+| P1 | **已验收**（零注入；200 ms 目标按决定移出验收） |
+| P2 | 暂缓，触发条件见 §4 |
+| P3 | **进行中**：闸门已解除（见下），link-local 注册与动态 /32 待做 |
+| P4 | nftables map，排在 P3 后 |
+| P5 | 多 GS / per-flow，v9.2 不适用，需重新生成场景 |
+| v9.2 | 单 anchor 基线保留；P1/P4 可作回归基准（P1 用 echoes/duration），P3 部分基准，P5 不适用 |
+| 验证规模 | **上限 20 UT**；50 UT 不跑，千级用离线规划 + netns 合成 + 容器微基准论证 |
+| containers | 0 |
+
+---
+
+## 7.1 P3 进展
+
+### 第一步：解除 `num_uts ≤ 20` 闸门（已完成，2026-12-13）
+
+`experiment_config.py`：
+
+- 上限不再写死 20，也不再有"between 1 and 8"的过期文案；容量由 `ut_pool` 派生（`1 << (24 - prefixlen)`，遵循"`192.0.2.0/22` 表示从 .2.0 起的 4 个 /24"的既有约定）；
+- 越界时给出可操作信息，例如 `num_uts must be between 1 and 32 (ut_pool 192.0.2.0/19 provides 32 terminal /24s)`；
+- 清理了重复的 literal-start 解析，`ut_pool` 必须以 /24 边界开始仍保留。
+
+验证：`tests/unit/examples/test_experiment_config.py` **1 passed**；容量检查实测 /19→32、/14→1024，1000 UT 用 /14 可加载，1025 被拒。
+
+下一步（P3 主体）：link-local 注册——UT 启动即可发注册、不等业务 IP，地址分配回归信令；之后再谈动态 /32 与 manifest 精简。
+
+### 第二步：地址分配回归信令（过渡实现，已被 /32 方案取代）
+
+**结论先行：这一步的方向做窄了。** 为了保住"每 UT 一个 /24 + 每 /24 一条路由/一条 NAT 规则"的旧语义，我把动态地址限制在各 UT 自己的 /24 内——但千级目标本来就是 `/32`，路由和 NAT 必须一起改，旧语义不是约束而是待消除的东西。
+
+因此 `SKYSEED_DYNAMIC_ADDRESS` + `service_pools` 只保留为过渡开关，**默认关闭，不再作为 P3 的落点**。
+
+### 第二步（修正）：/32 端到端
+
+**代码已齐（全部 `SKYSEED_ADDRESS_MODE=slash32` 门控，默认路径不变，全部编译通过）：**
+
+| 环节 | 文件 | 改动 |
+|---|---|---|
+| 全局取址 | `scene.py` | 从 `198.19.0.0/16` 按序取址 |
+| 锚点 /32 push | `routing.py` | `ForwardingRule(prefix, addr + "/32")` |
+| 主机路由 | `run_multi.py` | `follow_attachment` 用 `<addr>/32` |
+| 锚点全局池 | `node_configs.py` | `address_pool` 全局、静态表清空 |
+| NAT | `simu.py` + `instruction_executor.py` | 每条 anchor 一条 `{source: 池, backend: "nft"}`；executor 用 `nft -f` 装 `oifname "<egress>" masquerade`（无需 map / 出口 IP） |
+
+**已验证（实测）：**
+
+- `scene/emu/simu` 全流程构建成功（simu 56.7 s，224 份配置）；
+- `nat.json` 只有 **1** 条翻译（`source 198.19.0.0/16, backend nft`），不再是 20 条；
+- 锚点配置 `address_pool = 198.19.0.0/16`，`service_addresses` / `service_pools` 均为 0 条；
+- 单 UT 冒烟：`ut1/address.json = {"address": "198.19.0.10"}`，即 **GS 从全局池动态租 /32 成功**，attachment `route_activated: true`。
+
+**未验证（缺活容器证据）：**
+
+- 锚点 `ip route` 里是否只有 `198.19.0.10/32`；
+- `nft list ruleset` 是否只有一条 masquerade、`iptables -t nat -S` 是否 0 条 MASQUERADE。
+
+原因是检查脚本自身的问题（run 目录选到旧的、锚点容器按 label 没匹配上、收尾时容器还在创建），不是 /32 代码。环境已清理（`containers: 0`）。
+
+**下一步的最小修法**：锚点容器改用**名字后缀**定位（`docker ps --format '{{.Names}}' | grep '10.150.10.254'`，比手写 label 稳），并在 attach 完成后、kill 之前做那两条检查。
+
+### 2026-12-13 单 UT 实测结果（slash32）
+
+```text
+anchor = as150r-goonhilly-…-10.150.10.254      # 按名字后缀定位成功
+ut1/address.json = {"address": "198.19.0.10"}  # GS 从全局池动态租 /32
+锚点 ip route:
+    198.19.0.10 via 10.98.5.2 dev ssd5         # /32 主机路由，无 192.0.x.0/24 ✅
+iptables MASQUERADE 计数 = 1                    # 不是 20 条，per-UT 规则已消失 ✅
+docker exec <anchor> nft list ruleset          # ✗ 镜像里没有 nft 二进制
+```
+
+nft 规则的直接证据拿不到的原因：规则是**宿主机的 `nft`** 通过 setns 装进锚点 netns 的，容器镜像本来就没有 `nft`。Runner 在 `nat.masquerade` 失败时会抛异常中止，而该运行正常走到探针出数，所以是**间接证据**（安装未报错），不是直接证据。
+
+**取直接证据的方法**（下次运行期间执行，需 privileged + host PID）：
+
+```bash
+PID=$(docker inspect -f '{{.State.Pid}}' <anchor>)
+docker run --rm --privileged --pid host --network host s5-scale-probe:latest \
+  nsenter -t "$PID" -n nft list ruleset
+```
+
+`s5-scale-probe:latest` 是之前为 IPAM/NAT 原型构建的镜像，带 nftables、iproute2、python3，正好可以当这个只读探针。### 已知测试基线（2026-12-13 核对）
+
+`tests/unit/examples` 在干净 worktree `78a8cb7` 上**本来就有 6 个失败**（`test_terminal_cleanup.py` 等，根因是 `Attachment.ut_address` 在该测试的构造路径上未设置）。P1/P3 的改动不新增失败（干净树与改动树的失败集合用 `comm` 比对为空）。
+
+因此后续门禁用：
+
+```text
+tests/ut/*            必须全绿（地址、注册相关）
+实跑 20 UT            all_registered/all_attached/0 reconnect/max=1
+tests/unit/examples   不作为门禁，含 6 个既有失败
+```
+
+### 下一步：/32 三件套（必须同一步落地）
+
+```text
+routing.py:39-70         ForwardingRule(prefix, ut["pool"]) → ForwardingRule(prefix, addr + "/32")
+run_multi.py:128-140     follow_attachment 的 ip route replace <pool> → <addr>/32
+simu.py:134-146          per-UT nat 翻译 → 单条 {node: anchor, source: 全局池, backend: "nft"}
+instruction_executor.py  nat.masquerade 增 nft 后端（map: ip saddr → 出口地址）
+node_configs.py          service_addresses/address_pool → 全局池 + /32 租约
+```
+
+验证顺序：单 UT（看 GS 日志 `address_assigned pool=198.19.0.0/16`、锚点 `ip route` 里是 /32）→ 20 UT 回归。
+
+---
+
+## 8. 本轮代码改动
+
+无。为 50 UT 标定临时加过 `SKYSEED_MAX_UTS` 解锁，随"上限 20 UT"的决定已回滚；工作树只多出未跟踪的文档与实验 yaml。`num_uts` 上限与文案不一致的问题已在 P3 第一步正式修掉。
+
+---
+
+## 9. P1 进展
+
+### M1｜常驻 helper（已完成，2026-12-13）
+
+新增 `examples/s4_handover/experiment/ut/host_helper.py`：一个特权 helper 容器服务整场实验，父进程通过 unix socket 发 `{"op":"attach","config":…}`，helper 复用**未改动的** `Attachment.prepare()` 做 netlink，回复 `ready` 与耗时。
+
+20 UT 实测（`s5-scale/p1/p1-bench-20ut.json`）：
+
+| 路径 | ready | 每 UT | 说明 |
+|---|---:|---:|---|
+| 现状：每 UT 一个 helper 容器 | 20/20 | **718 ms** | `docker run --privileged … chroot` 的启动成本 |
+| P1：一个常驻 helper | 20/20 | **3.1 ms** | 20 个请求批量 62.5 ms；helper 自身启动 715 ms（整场一次） |
+
+- 建链本身 3.0 ms/UT（max 22 ms），与 netns 原型 6–9 ms 同量级；
+- 该项占现状 7.44 s/UT 的约 10%，**不是**最大头；最大头是 UT 容器 `docker run`、`docker inspect`、agent 与 echo 的 `cp`/`exec`；
+- 已知限制：`prepare()` 里的 `create_dummy("ssutidentity")` 不幂等，同一容器重复 attach 会 `EEXIST`（基准里用两套容器规避）。P1 正式接线时需要幂等化或保证一次成功。
+
+### M2｜消除注入动作（已完成，2026-12-13）
+
+做法（全部 `SKYSEED_UT_ZERO_INJECT=1` 门控，默认路径不变）：
+
+1. 新增两个镜像：`skyseed-ut:latest`（agent 运行时 + `echo_client.py` + 启动主管 `ut_entrypoint.py`）与 `skyseed-echo:latest`（echo server）；
+2. UT 容器改为镜像 entrypoint 启动，宿主只把 `<ut_output>` 挂到 `/run/ut`：配置、租约、探针日志、控制文件全走这个目录，**没有 `docker cp`、没有 `docker exec`**；
+3. echo 启动改为控制文件：宿主 `touch <ut_output>/start-echo`，容器内主管看到后拉起探针；
+4. 指标收集改为读宿主侧文件（不再 `docker exec cat`）；
+5. 配置、日志、控制三件事都变成"挂载目录里的数据"，容器里只有镜像自带的进程。
+
+零注入验证（`skyseed-ut:latest` 实容器）：
+
+```text
+ps:  PID 1 python3 /opt/skyseed-ut/ut_entrypoint.py   # 只有镜像进程
+注入路径: /etc/ut/agent.json   不存在
+          /tmp/echo_client.py  不存在
+```
+
+20 UT 端到端验收（`s5out-20zero/runs/run-20261213-194006`，600 s，27 个切换点）：
+
+| 指标 | 结果 | 对比 v9.2 |
+|---|---:|---|
+| 挂接/注册 | 20/20 | 20/20 |
+| reconnect | **0**（逐 UT） | 0 |
+| max_consecutive_timeouts | **1**（逐 UT） | 1 |
+| total_echoes | 128,493 | 128,126 |
+| 探针速率 | **9.52/s** | 10.0/s |
+| 相邻 UT 挂接间隔 | **7.57 s**（max 7.84） | 7.44 s |
+
+结论：
+
+- **P1 的"消除注入动作"目标达成**：启动流程里不再有往容器塞东西的动作，容器内进程全部来自镜像；
+- **但挂接耗时没有改善**（7.57 s vs 7.44 s）：被删掉的 `cp`/`exec` 与 helper 容器启动是并行的，不在关键路径上；关键路径是**每 UT 两次容器启动**（UT 容器 + helper 容器）加上地址租约等待；
+- 因此 200 ms/UT 的通过线必须靠 M3（常驻 helper + 批量/并行容器创建），M2 单独达不到；
+- 收尾 `collect_metrics` 在零注入模式下会因日志属主是容器内 root 而 `EACCES`，已修（零注入时不再回写日志，直接读挂载目录）。
+
+### M3｜常驻 helper 接线 + 并行容器创建（已实现，未验证）
+
+已改（全部 `SKYSEED_UT_ZERO_INJECT=1` 门控）：
+
+- `host_helper.py`：每个 attachment 起一个 `follow()` 线程（负责切换时换 access veth），close 时置 `stopped`；
+- `attachment.py`：新增 `ut_container_argv()` 与 `helper_attach()`；支持 `precreated=(name,pid)`，零注入时通过 `SKYSEED_HELPER_SOCKET` 把配置发给常驻 helper，不再起每 UT 的 helper 容器；
+- `run_multi.py`：部署后启动**一个**常驻 helper 容器（`skyseed-attach-helper`），并行预创建 20 个 UT 容器（`ThreadPoolExecutor(16)`），attach 循环按名字复用；结束时关闭 helper。
+
+状态：20 UT 验收完成（`run-20261213-204057`）。
+
+| 指标 | M3 | M2 | v9.2 |
+|---|---:|---:|---:|
+| 挂接/注册 | 20/20 | 20/20 | 20/20 |
+| reconnect | **0** | 0 | 0 |
+| max_consecutive_timeouts | **1** | 1 | 1 |
+| total_echoes | 132,842 | 128,493 | 128,126 |
+| 探针速率 | **10.00/s** | 9.52/s | 10.0/s |
+| **相邻 UT 挂接间隔** | **6.39 s** | 7.57 s | 7.44 s |
+
+结论：常驻 helper + 并行预创建把间隔从 7.57 s 降到 **6.39 s**（省 ~1.2 s，正是每 UT helper 容器启动的量级），但离 200 ms 还差约 32 倍。**剩余成本不在容器创建，也不在建链**（helper 内 3 ms），而在 attach 循环里每个 UT 都要重算一次 `deployment.containers()`——即 `docker compose ps -q` + 对 224 个容器做一次 `docker inspect`，这是下一步（M4）要消掉的。
+
+另：收尾 `collect_metrics` 写 `output/observations/metrics-multi.json` 时报权限错误（该目录是从 v9.2 输出树拷来的），导致 rc=1；数据面本身正常跑完，上面的数字由落盘日志离线统计。修法：零注入模式下把 metrics 写到 run 目录，或建目录时放宽属主。
+
+已定位并修掉两个真问题：
+
+1. **部署失败 = Docker 地址池耗尽**，与代码无关：多轮实验残留的 bridge 网络占满默认池，`docker compose up` 报 `invalid pool request: Pool overlaps with other one on this address space`。修法：跑前 `docker network prune -f`（或给 daemon 配 `default-address-pools`）。
+2. **常驻 helper 只 accept 一次**：父进程每个 attachment 开一条短连接，helper 读到 EOF 就退出，第二个 UT 就会连不上（且 `follow()` 线程随之消失）。已改成 accept 循环，只有收到 `shutdown` 才退出。
+
+1 UT 证据（`run-20261213-201355`）：`helper-container.log` 有 `helper ready`，`attachment.jsonl` 有 `prepared`/`attachment`，`address.json` 正常租约，探针出数——说明 helper 接线本身是通的。
+
+### M4｜缓存容器映射（已完成，2026-12-13）
+
+`deployment.containers()`（`docker compose ps` + 224 次 `docker inspect`）改为运行前算一次、由 `TerminalAttachment(containers=...)` 传入；`metrics-multi.json` 改写进 run 目录（修掉收尾权限错）。
+
+20 UT 结果（`run-20261213-205841`）：20/20 挂接、20/20 探针，**相邻 UT 间隔 5.58 s**（M3 6.39 → M4 5.58）。比预测的"省 3 s"少，说明 `deployment.containers()` 不是 3 s 级的大头；剩余 ~5.6 s 待剖析，首要嫌疑是 `TerminalAttachment.__enter__` 里对计划做全量遍历生成 `changes`（每个 `terminal.json` 约 244 KB，纯 Python 解析），其次是 `docker run` 之外的固定开销。
+
+结论：P1 的注入目标已达成（M2），耗时从 7.57 → 5.58 s，但离 200 ms 仍有约 28 倍；**剩余成本必须靠 profiling 定位**，不能再按猜测定向。
+
+---
+
+## 11. 收工快照（2026-12-13 深夜）
+
+### 已完成并留证
+
+- **P1 验收通过**：零注入（容器内进程全部来自镜像，无 `docker cp`/`docker exec` 注入）；20 UT 回归 `all_registered/all_attached/no_terminal_pool_on_server` 全 True、`max_consecutive=1`、`total_echoes=130620`；200 ms 目标按决定移出验收。挂接间隔 7.44 s（v9.2）→ 5.58 s（P1）。
+- **P3 第一步**：`num_uts` 上限改为由 `ut_pool` 派生（/19→32、/14→1024），测试通过。
+- **P3 /32 五件套代码**：`scene.py` 全局池取址、`routing.py` /32 push、`run_multi.py` /32 主机路由、`node_configs.py` 锚点全局池、`simu.py` 单条 nft 翻译 + `instruction_executor.py` nft 后端。
+- **单 UT 实测**：地址 `198.19.0.10`（GS 动态租）、锚点 `198.19.0.10 via 10.98.5.2 dev ssd5`（/32 主机路由）、`iptables MASQUERADE` 从 20 条降到 1 条（镜像自带）。
+
+### NAT 根因（2026-12-14 修正，已修复）
+
+**此前"节点镜像缺 nft 二进制"的判断是错的**——`nft` 在节点镜像里本来就有。真正根因：
+
+```text
+venv 安装的 skyseed → /home/chenhaochang/skyseed-project/skyseed/src/skyseed
+工作树改动          → /home/chenhaochang/skyseed-a/src/skyseed
+子进程              → chroot /host <venv-python> -m skyseed.runner.execution_process
+                       没有 PYTHONPATH，加载的是"安装版"旧代码
+```
+
+所以执行器侧的改动（nft 后端、追踪）**从未在子进程里执行过**；而追踪又写在容器 `/tmp` 或子进程 stdout（JSON 协议通道）里，全都看不见。
+
+修复（三处）：
+
+1. `CommandChannel` 启动子进程时显式传 `--env PYTHONPATH=<父进程 skyseed 源码根>`；
+2. `assert_same_source()` 不变量：子进程在 `open` 响应里回报自己的 `skyseed.__file__`，与父进程不一致直接报错；新增单测 `tests/unit/runner/test_execution_source.py`（3 项通过）；
+3. 删掉所有 stdout 打印（stdout 是 JSON 协议通道，一条打印就让父进程 `JSONDecodeError`）。
+
+`runtime.py` 加 nftables 的改动已回滚（不需要，避免无谓重建镜像）。
+
+单 UT 四条验证（2026-12-14）：
+
+```text
+nft:   table ip skyseed { chain postrouting { oifname "access10" masquerade } }   ✅
+route: 198.19.0.10 via 10.98.5.2 dev ssd5   (/32 主机路由)                        ✅
+lease: 198.19.0.10   (GS 从全局池动态租)                                          ✅
+probe: 35 行                                                                     ✅
+```
+
+### 20 UT 第一次 /32 回归（失败，已定位）
+
+`all_registered/all_attached=True`、`reconnects=0`，但 `total_echoes=7156`、`max_consecutive=353`：**只有 ut1 通**（7224 行 echo），ut2–ut20 全是 timeout。
+
+根因：slash32 下把 `service_pools` 清空后，GS 从全局 `/16` 顺序发地址，20 个 UT 拿到 `198.19.0.10 … 198.19.0.29`，**全在同一个 /24**；而路由里仍有按 `ut["pool"]`（每 UT 一个 /24）的规则，于是 ut2 的流量被 ut1 的 /24 规则吞掉。
+
+修法：`node_configs.py` 在 slash32 下保留每 UT 自己的 `/24` 作为**分配池**（`service_pools`），只清空静态地址表；NAT 与 push/主机路由仍是 /32。这样 ut2 拿到 `198.19.1.10`，与自己的 /24 一致。
+
+注意：这个约束是过渡性的——等所有基于 `pool` 的路由路径都改成 /32 后，每 UT 一个 /24 的分配池才可去掉（千级前要处理）。
+
+### 20 UT /32 回归（2026-12-14 通过，`run-20261214-170602`）
+
+修掉"同一 /24"之后重跑：
+
+```text
+all_registered=True  all_attached=True  no_terminal_pool_on_server=True
+total_echoes=132575   max_consecutive_timeouts=1   reconnects(total)=0
+逐 UT: ut1 7274 → ut20 5992（单调梯度，无异常）
+```
+
+对比：v9.2 是 128126，P1（/24 地址）是 130620；/32 的 132575 在同一量级（差异来自观测窗口，不是路径质量）。
+
+至此 **NAT 这条线闭环**：
+
+- 单 UT：nft 规则可见、/32 路由、动态租约、探针正常（四条全过）；
+- 20 UT：注册/挂接/0 reconnect/max=1 全部通过；
+- 错误可见性：`CommandChannel.request` 本就抛错；新增 `assert_same_source` 不变量 + 单测（3 passed），防止"子进程跑错 checkout"再次静默发生。
+
+仍待办（千级前）：
+
+1. 每 UT 一个 `/24` 的分配池是过渡约束——所有基于 `pool` 的路由路径改 /32 后可以去掉；
+2. `runtime.install()` 的包对所有节点共用；若要只给锚点装 nft 需按节点类型分镜像（20 UT 不受影响）；
+3. 所有改动仍未提交（用户未要求 commit）。
+
+### 关于"response['error'] 检查"与镜像范围（2026-12-14 澄清）
+
+- `CommandChannel.request` 本来就会在子进程 `error` 时抛 `RuntimeError`（`execution_process.py:42-43`），所以"执行器失败被静默吞掉"的判断不成立。真正的问题是**子进程加载了另一份 checkout**，已用 `PYTHONPATH` + `assert_same_source` 修掉；错误检查本身无需再加。
+- `nft` 在节点镜像（`skyseed-build:*`）里本来就有（单 UT 验证 `nft rc=0`）；`runtime.py` 加 `nftables` 的改动已回滚，**不需要重建镜像**。
+- 千级前要分清：`runtime.install()` 对所有节点（卫星、GS、UT）共用 `DEFAULT_PACKAGES`；若要只给锚点装 nft，需要按节点类型分镜像。20 UT 验证不受影响。
+
+### 工作树里需要知道的东西（全部未提交）
+
+| 文件 | 内容 |
+|---|---|
+| `attachment.py`、`run_multi.py`、`host_helper.py`、`ut_entrypoint.py` | P1 零注入 / 常驻 helper（`SKYSEED_UT_ZERO_INJECT` 门控） |
+| `scene.py`、`routing.py`、`node_configs.py`、`simu.py`、`instruction_executor.py` | /32 与 nft NAT（`SKYSEED_ADDRESS_MODE=slash32` 门控） |
+| `execution_process.py` | 子进程 PYTHONPATH 钉到父进程源码根 + `assert_same_source` 不变量 |
+| `tests/unit/runner/test_execution_source.py` | 不变量单测（3 项） |
+| `experiment_config.py` | `num_uts` 容量由池派生 |
+
+诊断探针已在 2026-12-14 全部移除（`runner.py`/`plan_queue.py`/`instruction_executor.py`/`execution_process.py` 里的 `/tmp/skyseed-nat-trace.log` 写入与 stdout 打印）。
+
+### 环境
+
+`containers: 0`，网络已 prune；`/home/chenhaochang/s5out-32zero` 场景与计划可复用（**镜像无需重建**——nft 本来就在节点镜像里）。
+
+### 操作注意事项（2026-12-14 补）
+
+1. **wsl 转义坑**：`wsl.exe -- bash -lc '...'` 下 `\|`、`$VAR`、嵌套引号会被二次解析，至少 6 次命令失败源于此。诊断命令一律用多个 `-e`、无特殊字符，或写成 `.sh` 文件再 `bash` 执行。
+2. **子进程的 stdout 是协议通道**：任何 `print()` 都会让父进程 `JSONDecodeError`；子进程诊断只能走 stderr（父进程收进 run 的 `helper.log`）。
+3. **子进程必须用父进程的 checkout**：`chroot /host <venv-python> -m skyseed...` 默认加载安装版；已用 `PYTHONPATH` + `assert_same_source` 固化。修改 `src/skyseed` 后若"改了没效果"，先确认这点。
+
+---
+
+## 12. PYTHONPATH 根因影响范围（2026-12-14 核实）
+
+子进程（`skyseed.runner.execution_process`）执行 `_channel.request("apply", …)` 的**全部 link-stream 指令**：`veth.create`、`interface.configure`、`netem.replace`、`link.activate`、`link.unbind`、`veth.delete`、`linux.route`、`nat.masquerade`，以及 BPF 标签程序的 `prepare`/`step`。link/route 确实也走子进程。
+
+**但对 v9.2 / P1 的数据没有影响**：
+
+```text
+git diff --stat cef3b26 <v9.2 b591181> -- src/skyseed   → 只有 1 个文件：ut/agents/gs_service.py (+9/-1)
+git diff --stat cef3b26 <P1 78a8cb7>   -- src/skyseed   → 同上
+```
+
+`gs_service.py` 运行在 **GS 容器的 agent 进程**中（镜像烘焙），不在 runner 子进程。runner 子进程导入的全部模块（`runner/*`、`bpf/*`、`netlink`）在 cef3b26 与 v9.2/P1 之间**逐字节相同**。所以两次基线的执行语义与工作树一致，**数据可信，无需重验**。
+
+真正的分叉是 2026-12-14 才出现的：nft 后端只存在于工作树。这也解释了 NAT 为什么一直"没生效"——子进程跑的是没有 `_apply_nft` 的旧执行器。
+
+新增不变量：子进程在 `open` 响应里回报 `skyseed.__file__`，`assert_same_source()` 与父进程不一致即报错（单测 3 项）。**任何新增的子进程调用路径都必须走这个不变量**，否则会静默加载另一份代码。
+
+---
+
+## 13. P3 收口清单（2026-12-14）
+
+| 项 | 状态 | 说明 |
+|---|---|---|
+| `num_uts` 闸门解除 | ✅ | 由 `ut_pool` 派生容量 |
+| `/32` 主机路由 + push | ✅ | 20 UT 验证 |
+| NAT 迁到 nft | ✅ | 每出口一条 `masquerade`（不需要 map，比原计划简单） |
+| 全局池取址（scene） | ✅ | 每 UT 从 `198.19.0.0/16` 取址 |
+| GS 动态租约 | ✅ | `allocate()` 在 UT 自己的 `/24` 内租；单 UT + 20 UT 验证 |
+| link-local 注册 | ✅（已具备） | UT agent 在 access 链路（169.254.x.x）上发 REGISTER，地址由 OFFER 带回；日志顺序 `register_sent → ip_assigned`；无新增代码 |
+| manifest 结构 | ⚠️ 过渡 | 仍保留每 UT 一个 `pool` /24；`service_address` 字段未清（slash32 下 GS 已不用） |
+| 容量校验 | ⚠️ 按 /24 | 当前 `1 << (24-prefixlen)`，与 /24 分配池一致；改全局 /32 池时再改 |
+| 零注入 | ✅ | P1 已验收，P3 无需补充 |
+
+---
+
+## 14. `/24` 分配池评估（千级可接受，但池要放大）
+
+- `198.19.0.0/16` 只有 **256 个 /24**，装不下 1000 UT。
+- 千级下"每 UT 一个 /24"需要 `/14`（1024 个 /24，容量 1022）或 `/13`，只需把 `SKYSEED_ADDRESS_POOL` 从 `/16` 改大。
+- `service_pools` 会维护 1000 条映射——可接受的内存/配置成本。
+- **结论：`/24` 分配池千级可用，但池前缀要从 `/16` 放大到 `/14`；改全局 `/32` 租约池是可选优化，不是千级阻塞。**
+
+---
+
+## 15. P4 状态
+
+P4 原任务"NAT 换 nftables map，装机优化"。P3 已改用 nft `masquerade`（每出口一条，O(1) 安装），**不需要 map**，所以 **P4 被 P3 覆盖、可以关闭**。
+
+§9 里还没做、且不属于 P4 的项：多 GS 回程/NAT（P5 前置）、per-flow GS 选择（P5）、conntrack 提升、1000 UT 启动（P1/P2 已覆盖一部分）。
+
+---
+
+## 16. P3 基准口径、v9.3 Tag 与千级阻塞（2026-12-14）
+
+### 16.1 基准口径归一化（echoes/duration）
+
+| 运行 | total_echoes | total timeouts | max_consecutive | 平均 echo 窗口 | 速率 |
+|---|---:|---:|---:|---:|---:|
+| v9.2（旧地址 + 旧 NAT） | 128126 | 40 | 1 | 638.9 s | 10.03/s |
+| P1（零注入、/24 分配、旧 NAT） | 130620 | 16 | 1 | 654.2 s | 10.03/s |
+| P3（/32 + nft NAT） | 132575 | 14 | 1 | 664.0 s | 10.03/s |
+
+- 三组速率完全一致（10.03/s）→ 132575 比 128126 多出的 3.5% **全部来自 echo 观测窗口变长**（639→664 s），不是 /32+NAT 的吞吐收益。
+- total timeouts 40 → 16 → 14，`max_consecutive=1` 不变；timeout 数量取决于 echo 窗口覆盖到的切换点，不能直接横向比。
+- **正式口径：echoes/duration（≈10.0/s）+ max_consecutive + reconnects；total_echoes 只能同窗口比。**
+- 窗口定义：首条 echo → 末条 echo（不含 v9.2 日志尾部 `path_down` 的 ~30 s）。total_echoes 用 `observations/metrics-multi.json`（采集时刻）；日志全量统计会多几百条（采集后探针仍在跑），比较时统一用官方数。
+
+### 16.2 link-local 注册（已验证）
+
+- ut1 日志：17 次 `register_sent`（发往 `169.254.11.1:9102`，此时 `Network is unreachable`，业务 IP 未配置），随后 09:09:04.820 才 `IP assigned by GS: 198.19.0.10`；`ut_client.on_offer` 收到 OFFER 后才 `ip addr replace {}/32 dev svc`（`ut_client.py:276-287`）。
+- GS 在 UT 没有业务 IP 时用 access 源地址回 OFFER，不依赖预配地址绕过。
+- 访问段：`access_base=169.254.11.0/30`，卫星侧 `.1`、UT 侧 `.2`（`attachment.py:311-312`，与 `terminal.json` 一致）。
+- 结论：link-local 注册从"已具备"升级为**"已验证"**。
+
+### 16.3 Tag 语义
+
+| Tag | 语义 |
+|---|---|
+| `v9.0-s5-10ut` | 10 UT 零 reconnect（旧地址 + 旧 NAT） |
+| `v9.1-s5-20ut` | 错相 20 UT（旧地址 + 旧 NAT） |
+| `v9.2-s5-20ut-sync` | 真同步 20 UT（旧地址 + 旧 NAT）——**不再是"最新基准"，仅历史对照** |
+| `v9.3-s5-20ut-slash32` | /32 地址 + 动态租约 + nft 单条 masquerade NAT；20 UT：132575 echoes / 0 reconnect / max=1——**最新基准** |
+
+v9.3 需要 `SKYSEED_ADDRESS_MODE=slash32` 等环境（见 §11 命令）；对照必须用 echoes/duration。
+
+### 16.4 千级阻塞（比地址更早撞的墙）
+
+- **Mesh 增长模型**：20 UT 的 `agents/mesh.json` 已有 **560** 条链路（28 条/UT）；1000 UT ⇒ 约 **28,000** 条。计划文件 20 UT 已 **77.5 MB / 97,364 个 /32 条目**，按同一比例 1000 UT 会是数量级 5M 条目、数 GB 计划；plan 编译、BPF 标签表、mesh 建链都会先于地址耗尽撞墙。
+- **每 UT 容器串行启动**：P1 后 5.58 s/UT（20 UT 实测），1000 UT ≈ 1.5 h。
+- **邻居表（P2）**：动态 ARP 在 ~512 条时溢出（20 UT 远低于此）。
+- **地址**：全局 `/16` 有 65,536 个 `/32`，1000 UT 只用 1.5%；若保留每 UT `/24` 分配池，池要从 `/16` 扩到 `/14`。
+- 结论：千级第一道墙是 **mesh/plan 增长与串行启动**，不是地址。
+
+### 16.5 本轮未做（保留项）
+
+- 锚点镜像包列表：`runtime.install()` 对所有节点共用 `DEFAULT_PACKAGES`，千级前确认锚点是否需要独装。
+- P2 邻居表触发条件（>200 UT / overflow 日志 / 20 UT 局部触发）——已写 §4，暂缓。
+- 多 GS 回程与 per-flow GS（P5 主体）。
+- 千级阻塞类（Mesh 增长模型、多 anchor 分摊、1000 条 /32 路由评估）——后续评估。
