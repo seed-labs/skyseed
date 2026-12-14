@@ -665,3 +665,54 @@ SYN_RECV    src=169.254.11.2 dst=10.150.10.10 sport=50638 dport=9000 -> ...
 - `CommandChannel` 启动命令是 `docker run … --entrypoint /usr/sbin/chroot <image> /host <sys.executable> -m skyseed.runner.execution_process`，`/host` 是 `--mount type=bind,source=/,target=/host,readonly`——**宿主根目录**。chroot 之后 `nft` 解析到宿主的 `/usr/sbin/nft`（宿主 nftables v1.0.9）。
 - 结论：**锚点镜像不需要独装 nft**；执行器的 nft 能力依赖**宿主安装 nftables**。千级前若要全容器化执行环境，需要在镜像里补 nftables。
 - 另：`runner.py:358` 的子进程镜像取 `next(iter(deployment.containers()))["Config"]["Image"]`（部署里第一个节点的镜像），不是 `skyseed-build` 标签本身。
+
+---
+
+## 19. 执行环境容器化：前置检查报告（2026-12-14）
+
+**范围**：只枚举依赖与风险，不改代码。v9.3 基准仍走 `chroot /host`。
+
+### 19.1 现状（启动命令）
+
+```text
+docker run --rm -i --privileged --pid host --network host \
+  --env PYTHONPATH=<宿主 skyseed 源码根> \
+  --mount type=bind,source=/,target=/host,readonly \
+  --entrypoint /usr/sbin/chroot <节点镜像> /host <宿主 venv python> \
+  -m skyseed.runner.execution_process
+```
+
+- 生命周期：`Runner.prepare()` 里创建**一个** `CommandChannel`（`runner.py:362`），整个 run 复用，JSON-lines 交互；不是 per-request，也不是 per-UT。关闭时 `close`。
+- 外部二进制：只用 `nft`（`_apply_nft`）和 `iptables`/`iptables-legacy`（legacy NAT 路径）。**veth / 地址 / netem / 路由全部走 netlink（`netlink.py`，纯 Python），不 shell 出 `ip`/`tc`。**
+- netns 访问：`os.open(f"/proc/{target['pid']}/ns/net")`（`instruction_executor.py:59,191`），`os.setns` 切换；依赖宿主 PID 命名空间。
+
+### 19.2 九项依赖：现状 → 容器化后
+
+| # | 依赖 | 当前用什么 | 镜像内现状（锚点/卫星镜像实测） | 容器化后 |
+|---|---|---|---|---|
+| 1 | Python/venv | 宿主 `/home/.../.venv-s4`（3.12.3） | Python **3.12.3**（同版本，无需 venv）；`python3-minimal` | 用镜像 `python3`；不再需要宿主 venv |
+| 2 | skyseed 源码 | `PYTHONPATH=<宿主源码根>` | 镜像无 skyseed 包 | 二选一：镜像内安装 skyseed（`pip install`）或 bind-mount 源码；`skyseed/__init__.py` 导入 `.scene`，需要 numpy/astropy/sgp4/PyYAML/seedemu 全套依赖 |
+| 3 | nft | 宿主 `/usr/sbin/nft` v1.0.9（经 chroot） | **无 nft**（全部节点镜像） | **必须补 `nftables`**；版本与宿主 v1.0.9 兼容（同为 Ubuntu 24.04 系列即可） |
+| 4 | ip / tc | 未使用（netlink） | 有 ip、tc | 不需要；保留无妨 |
+| 5 | iptables | legacy NAT 路径用（`iptables-legacy`/`iptables`） | 有 | 若彻底删除 legacy 分支则不需要；否则保留 |
+| 6 | setns | `--privileged --pid host`，读 `/proc/<pid>/ns/net` | — | 仍需 `--pid host`；权限可用 `--cap-add SYS_ADMIN --cap-add NET_ADMIN`（+ BPF 需要 `CAP_BPF`/`CAP_SYS_ADMIN`）替代 `--privileged`，需实测 map attach 是否需要更多 |
+| 7 | `/host` 挂载 | 只用于 chroot 提供 venv + nft | — | 可去掉；若选择挂源码则只挂源码目录（可行只读） |
+| 8 | 文件路径 | 子进程只读 `/proc`；诊断日志由父进程写 `output/helper.log` | 容器 `/tmp` 独立 | 容器内不写宿主路径；若需要共享（地址/lease）走 volume，且记住"子进程 /tmp 不共享"的坑只会更强 |
+| 9 | `assert_same_source` | 比较子进程与父进程的 `skyseed.__file__` | — | **挂载源码（同路径）时不变式原样可用**；装包方案则路径必然不同，需要改成比较"源码标识"（git sha/版本号 + dirty 标记），由父进程注入环境变量，子进程回报 |
+
+### 19.3 五个阻塞/风险评估
+
+1. **权限模型**：必须能 `setns` 进其他容器 netns 并在其中建 veth/BPF/路由 → 至少 `SYS_ADMIN` + `NET_ADMIN`（BPF attach 可能还要 `BPF`）；`--privileged` 是当前可行做法，收紧到 cap 集需要一次验证。结论：**可行，需实测最小 cap 集**。
+2. **能否看到其他容器 netns**：依赖 `--pid host` 读取 `/proc/<host pid>/ns/net`；不需要 `--network host`（子进程自己 setns 到目标 netns）。结论：**保留 `--pid host`；`--network host` 可去掉**（待验证）。
+3. **千级规模**：执行器是**每个 run 一个常驻容器**，不是 per-request/per-UT，启动开销与 UT 数无关。结论：**常驻模型不变，无需为千级重新设计**。
+4. **镜像一致性**：容器化后执行器需要一个**独立 runner 镜像**（python3 + skyseed + 依赖 + nftables），与节点镜像（`DEFAULT_PACKAGES`：python3-minimal/iputils-ping/iptables）不同。当前 `runner.py:358` 取"部署里第一个节点的镜像"，需要改成专用 runner 镜像。结论：**需新镜像**。
+5. **回滚路径**：chroot 路径是 v9.3 基准，改造必须在开关后保留（如 `SKYSEED_RUNNER_CHROOT=1`），默认走旧路径，新路径验证通过再切。结论：**加开关可回滚，必须做**。
+
+### 19.4 建议的最小改造顺序（本轮不执行）
+
+1. 建 runner 镜像（python3 + skyseed + 依赖 + nftables / iptables / conntrack）。
+2. `CommandChannel` 按开关二选一：chroot（旧）/ 镜像内 `python -m skyseed.runner.execution_process`（新）。
+3. 源码一致性：优先 bind-mount 源码保持 `assert_same_source`；若走装包，改成版本标识校验。
+4. 权限：先 `--privileged --pid host` 跑通，再实测收紧到 cap 集；去掉 `--network host`。
+5. 用单 UT 验证运行、再 20 UT 回归对比 v9.3（132575 / 0 reconnect / max=1）。
+6. 验证通过后才把默认切到容器化，旧路径留作 fallback。
