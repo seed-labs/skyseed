@@ -9,6 +9,7 @@ from ipaddress import IPv4Address, ip_network
 import json
 import os
 from pathlib import Path
+import shutil
 import signal
 import socket
 import struct
@@ -21,6 +22,11 @@ import uuid
 from skyseed import load_plans
 from skyseed.runner.instruction_executor import _setns
 from skyseed.runner.netlink import RouteSocket, _attr, _text, _u32
+
+# P1: when set, nothing is copied or executed into the terminal container at
+# run time; the image already carries the supervisor and the probe.
+ZERO_INJECT = os.environ.get("SKYSEED_UT_ZERO_INJECT") == "1"
+UT_IMAGE = os.environ.get("SKYSEED_UT_IMAGE", "")
 
 
 class EdgeSocket(RouteSocket):
@@ -36,13 +42,46 @@ class EdgeSocket(RouteSocket):
         self.request(33 if delete else 32, payload, flags=0 if delete else 0x600)
 
 
+def ut_container_argv(name, ut_id, image, output, echo_host):
+    """docker run argv for one terminal container (image content only)."""
+    return [
+        "docker", "run", "-d", "--init", "--name", name,
+        "--label", "skyseed.example=s4-handover", "--network", "none", "--cap-add", "NET_ADMIN",
+        "--label", "org.seedsecuritylabs.seedemu.meta.nodename={}".format(ut_id),
+        "--label", "org.seedsecuritylabs.seedemu.meta.displayname=UT \u00b7 {}".format(ut_id),
+        "--label", "org.seedsecuritylabs.seedemu.meta.role=Host",
+        "--label", "org.seedsecuritylabs.seedemu.meta.asn=150",
+        "--sysctl", "net.ipv4.conf.all.rp_filter=0",
+        "--mount", "type=bind,source={},target=/run/ut".format(output),
+        "--env", "UT_CONFIG=/run/ut/agent.json",
+        "--env", "UT_ECHO_HOST={}".format(echo_host),
+        "--entrypoint", "python3", image, "/opt/skyseed-ut/ut_entrypoint.py"]
+
+
+def helper_attach(socket_path, config, timeout=300.0):
+    """Send one attachment to the persistent host helper, wait for "ready"."""
+    connection = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    connection.settimeout(timeout)
+    try:
+        connection.connect(socket_path)
+        stream = connection.makefile("rwb")
+        stream.write((json.dumps({"op": "attach", "config": config}) + "\n").encode())
+        stream.flush()
+        reply = json.loads(stream.readline())
+        stream.close()
+    finally:
+        connection.close()
+    return reply
+
+
 class TerminalAttachment:
     """Parent owns the UT container and one observer/attachment process."""
     def __init__(self, scene, deployment, plans, output, *, ground_stations=None, repetition=None,
                  agent_config=None, initial_node=None, ut_pool_prefix=None,
                  extra_ground_ips=(), address_timeout=120.0, runtime_bundle=None,
                  zone=None, ut_id="ut", interface=None, access_base=None,
-                 execution_file=None, zone_schedule=None, schedule_origin_file=None):
+                 execution_file=None, zone_schedule=None, schedule_origin_file=None,
+                 precreated=None, containers=None):
         self.scene, self.deployment, self.plans = scene, deployment, plans
         self.output = Path(output).resolve()
         self.grounds = ground_stations
@@ -62,6 +101,10 @@ class TerminalAttachment:
         self.execution_file = (Path(execution_file).resolve() if execution_file is not None
                                else self.output / "execution.jsonl")
         self.name = "skyseed-ut-" + uuid.uuid4().hex[:10]
+        self.precreated = precreated
+        # One `docker compose ps` + `docker inspect` of the whole deployment
+        # costs seconds; run_multi computes it once and passes it in.
+        self.container_map = containers
         self.process = None
         self.container = None
         self.diagnostics = None
@@ -111,25 +154,44 @@ class TerminalAttachment:
         if initial_node is None and serving_nodes:
             initial_node = sorted(serving_nodes)[0]
         # Deployed GS can be absent from plans when they have no satellite links.
-        containers = {}
-        for container in self.deployment.containers().values():
-            identity = container["Config"]["Labels"].get("org.seedsecuritylabs.seedemu.meta.skyseed.scene_id")
-            if identity is not None:
-                containers[identity] = container
-        image = containers[ground]["Config"]["Image"]
+        if self.container_map is not None:
+            containers = self.container_map
+        else:
+            containers = {}
+            for container in self.deployment.containers().values():
+                identity = container["Config"]["Labels"].get("org.seedsecuritylabs.seedemu.meta.skyseed.scene_id")
+                if identity is not None:
+                    containers[identity] = container
+        image = UT_IMAGE or containers[ground]["Config"]["Image"]
         try:
-            self.container = subprocess.run([
-                "docker", "run", "-d", "--init", "--name", self.name,
-                "--label", "skyseed.example=s4-handover", "--network", "none", "--cap-add", "NET_ADMIN",
-                "--label", "org.seedsecuritylabs.seedemu.meta.nodename={}".format(self.ut_id),
-                "--label", "org.seedsecuritylabs.seedemu.meta.displayname=UT · {}".format(self.ut_id),
-                "--label", "org.seedsecuritylabs.seedemu.meta.role=Host",
-                "--label", "org.seedsecuritylabs.seedemu.meta.asn=150",
-                "--sysctl", "net.ipv4.conf.all.rp_filter=0", "--entrypoint", "sleep", image, "infinity"],
-                check=True, capture_output=True, text=True).stdout.strip()
-            ut = json.loads(subprocess.run(["docker", "inspect", self.container], check=True,
-                                          capture_output=True, text=True).stdout)[0]
-            pid = ut["State"]["Pid"]
+            if ZERO_INJECT and self.precreated is not None:
+                # run_multi created the terminal container in parallel and left
+                # its configuration in the mounted directory before it started.
+                self.container, pid = self.precreated
+            else:
+                if ZERO_INJECT:
+                    # Everything the container runs comes from the image; the host
+                    # only mounts the terminal directory and leaves data files there.
+                    if self.agent_config is not None:
+                        shutil.copyfile(self.agent_config, self.output / "agent.json")
+                    command = ut_container_argv(self.name, self.ut_id, image, str(self.output),
+                                                next(iter(self.extra_ground_ips), ""))
+                else:
+                    command = [
+                        "docker", "run", "-d", "--init", "--name", self.name,
+                        "--label", "skyseed.example=s4-handover", "--network", "none",
+                        "--cap-add", "NET_ADMIN",
+                        "--label", "org.seedsecuritylabs.seedemu.meta.nodename={}".format(self.ut_id),
+                        "--label", "org.seedsecuritylabs.seedemu.meta.displayname=UT \u00b7 {}".format(self.ut_id),
+                        "--label", "org.seedsecuritylabs.seedemu.meta.role=Host",
+                        "--label", "org.seedsecuritylabs.seedemu.meta.asn=150",
+                        "--sysctl", "net.ipv4.conf.all.rp_filter=0",
+                        "--entrypoint", "sleep", image, "infinity"]
+                self.container = subprocess.run(command, check=True, capture_output=True,
+                                                text=True).stdout.strip()
+                pid = int(subprocess.run(
+                    ["docker", "inspect", "-f", "{{.State.Pid}}", self.container],
+                    check=True, capture_output=True, text=True).stdout.strip())
             relevant = {key.split("|", 1)[1] for key in changes} | set(grounds)
             if initial_node is not None:
                 relevant.add(initial_node)
@@ -161,6 +223,15 @@ class TerminalAttachment:
                       "output": str(self.output)}
             path = self.output / "terminal.json"
             path.write_text(json.dumps(config, indent=2) + "\n")
+            helper_socket = os.environ.get("SKYSEED_HELPER_SOCKET", "")
+            if ZERO_INJECT and helper_socket:
+                # One persistent helper serves every terminal: identical netlink
+                # work, but no helper container per UT.
+                reply = helper_attach(helper_socket, config)
+                if not reply.get("ready"):
+                    raise RuntimeError("persistent helper rejected {}: {}".format(
+                        self.ut_id, reply.get("error")))
+                return self
             self.diagnostics = (self.output / "terminal-helper.log").open("w")
             command = ["docker", "run", "--rm", "-i", "--privileged", "--pid", "host", "--network", "host",
                        "--name", self.name + "-helper", "--label", "skyseed.example=s4-handover",
@@ -172,7 +243,7 @@ class TerminalAttachment:
                                             stderr=self.diagnostics, text=True, start_new_session=True)
             # The helper creates the initial access veth and then waits for the
             # lease.  The agent can only start once that veth exists.
-            if self.agent_config is not None:
+            if self.agent_config is not None and not ZERO_INJECT:
                 self._start_agent()
             if self.process.stdout.readline().strip() != "ready":
                 raise RuntimeError(f"terminal preparation failed: {self.output / 'terminal-helper.log'}")

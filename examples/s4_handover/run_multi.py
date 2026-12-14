@@ -9,6 +9,8 @@ from datetime import datetime
 import json
 import os
 from pathlib import Path
+import shutil
+import socket
 import subprocess
 import sys
 import threading
@@ -20,8 +22,107 @@ from experiment.ut import TerminalAttachment
 from run import (SCENE_ID_LABEL, SCRIPTS, _docker, runtime_bundle, start_node_agents,
                  sync_runtime)
 
+ZERO_INJECT = os.environ.get("SKYSEED_UT_ZERO_INJECT") == "1"
+SLASH32 = os.environ.get("SKYSEED_ADDRESS_MODE") == "slash32"
+UT_IMAGE = os.environ.get("SKYSEED_UT_IMAGE", "")
 
-def start_echo_servers(deployment, build, project, manifest):
+
+def start_persistent_helper(run_output):
+    """One privileged helper container for the whole run (zero-injection mode)."""
+    if not ZERO_INJECT:
+        return None
+    Path(run_output).mkdir(parents=True, exist_ok=True)
+    socket_path = str(Path(run_output) / "helper.sock")
+    name = "skyseed-attach-helper"
+    subprocess.run(["docker", "rm", "-f", name], capture_output=True)
+    image = UT_IMAGE or "skyseed-ut:latest"
+    command = ["docker", "run", "-i", "--privileged", "--pid", "host", "--network", "host",
+               "--name", name,
+               "--mount", "type=bind,source=/,target=/host,readonly",
+               "--mount", "type=bind,source={},target=/host{}".format(run_output, run_output),
+               "--entrypoint", "/usr/sbin/chroot", image, "/host", sys.executable,
+               str(Path(__file__).resolve().parent / "experiment" / "ut" / "host_helper.py"),
+               "--socket", socket_path]
+    log_path = Path(run_output) / "helper-container.log"
+    stream = open(log_path, "w")
+    process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=stream,
+                               stderr=subprocess.STDOUT, text=True)
+    deadline = time.time() + 60
+    while time.time() < deadline:
+        if Path(socket_path).exists():
+            break
+        if process.poll() is not None:
+            raise RuntimeError("persistent helper exited: " + log_path.read_text()[-2000:])
+        time.sleep(0.05)
+    else:
+        raise RuntimeError("persistent helper never published {}: {}".format(
+            socket_path, log_path.read_text()[-2000:]))
+    os.environ["SKYSEED_HELPER_SOCKET"] = socket_path
+    print("Persistent attachment helper", socket_path, flush=True)
+    return {"process": process, "name": name, "socket": socket_path}
+
+
+def stop_persistent_helper(helper):
+    if not helper:
+        return
+    try:
+        connection = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        connection.settimeout(30)
+        connection.connect(helper["socket"])
+        stream = connection.makefile("rwb")
+        stream.write(b'{"op": "shutdown"}\n')
+        stream.flush()
+        stream.readline()
+        stream.close()
+        connection.close()
+    except OSError:
+        pass
+    try:
+        helper["process"].wait(timeout=60)
+    except subprocess.TimeoutExpired:
+        helper["process"].kill()
+    subprocess.run(["docker", "rm", "-f", helper["name"]], capture_output=True)
+    os.environ.pop("SKYSEED_HELPER_SOCKET", None)
+
+
+def precreate_terminals(deployment, manifest, output, run_output):
+    """Create every terminal container in parallel before the attach loop."""
+    if not ZERO_INJECT:
+        return {}
+    import uuid
+    from concurrent.futures import ThreadPoolExecutor
+    from experiment.ut.attachment import ut_container_argv
+
+    containers = {container["Config"]["Labels"].get(SCENE_ID_LABEL): container
+                  for container in deployment.containers().values()
+                  if container["Config"]["Labels"].get(SCENE_ID_LABEL)}
+
+    def create(ut):
+        name = "skyseed-ut-" + uuid.uuid4().hex[:10]
+        directory = run_output / ut["ut_id"]
+        directory.mkdir(parents=True, exist_ok=True)
+        source = output / "agents" / (ut["ut_id"] + ".json")
+        if source.is_file():
+            shutil.copyfile(source, directory / "agent.json")
+        image = UT_IMAGE or containers[ut["anchor_gs"]]["Config"]["Image"]
+        argv = ut_container_argv(name, ut["ut_id"], image, str(directory), ut["echo_address"])
+        result = subprocess.run(argv, capture_output=True, text=True)
+        if result.returncode:
+            raise RuntimeError("docker run {}: {}".format(name, result.stderr.strip()))
+        pid = int(subprocess.run(["docker", "inspect", "-f", "{{.State.Pid}}", name],
+                                 check=True, capture_output=True, text=True).stdout.strip())
+        return ut["ut_id"], (name, pid)
+
+    results = {}
+    with ThreadPoolExecutor(max_workers=16) as pool:
+        for ut_id, value in pool.map(create, manifest["uts"]):
+            results[ut_id] = value
+    return results
+
+
+
+
+def start_echo_servers(deployment, build, project, manifest, log_root=None):
     containers = {container["Config"]["Labels"].get(SCENE_ID_LABEL): container
                   for container in deployment.containers().values()
                   if container["Config"]["Labels"].get(SCENE_ID_LABEL)}
@@ -35,14 +136,23 @@ def start_echo_servers(deployment, build, project, manifest):
                   by_network[network]["name"], network), flush=True)
             continue
         anchor = containers[ut["anchor_gs"]]
-        image = anchor["Config"]["Image"]
+        image = os.environ.get("SKYSEED_ECHO_IMAGE") or anchor["Config"]["Image"]
         name = "{}-echo-{}".format(project, ut["ut_id"])
         _docker("rm", "-f", name, check=False)
-        _docker("run", "-d", "--name", name, "--network", network,
-                "--ip", ut["echo_address"], "--entrypoint", "sleep", image, "infinity")
-        _docker("cp", str(SCRIPTS / "echo_server.py"), f"{name}:/tmp/echo_server.py")
-        _docker("exec", "-d", name, "python3", "/tmp/echo_server.py", "9000",
-                "/var/log/echo-server.log")
+        if ZERO_INJECT:
+            directory = Path(log_root or ".").resolve()
+            directory.mkdir(parents=True, exist_ok=True)
+            _docker("run", "-d", "--name", name, "--network", network,
+                    "--ip", ut["echo_address"],
+                    "--mount", "type=bind,source={},target=/run/echo".format(directory),
+                    "--entrypoint", "python3", image, "/opt/echo_server.py", "9000",
+                    "/run/echo/echo-server.log")
+        else:
+            _docker("run", "-d", "--name", name, "--network", network,
+                    "--ip", ut["echo_address"], "--entrypoint", "sleep", image, "infinity")
+            _docker("cp", str(SCRIPTS / "echo_server.py"), f"{name}:/tmp/echo_server.py")
+            _docker("exec", "-d", name, "python3", "/tmp/echo_server.py", "9000",
+                    "/var/log/echo-server.log")
         servers[ut["ut_id"]] = {"name": name, "address": ut["echo_address"]}
         by_network[network] = servers[ut["ut_id"]]
         print("Echo server {} {} on {}".format(ut["ut_id"], ut["echo_address"], network),
@@ -140,7 +250,12 @@ def follow_attachment(anchor, state, mapping, pool):
         time.sleep(0.05)
 
 
-def start_echo_client(container, address, duration=3600):
+def start_echo_client(container, address, duration=3600, output=None):
+    if ZERO_INJECT and output is not None:
+        # Control channel: the image-baked supervisor starts the probe when this
+        # file appears, so no docker cp / docker exec is involved.
+        Path(output, "start-echo").write_text("")
+        return
     _docker("cp", str(SCRIPTS / "echo_client.py"), f"{container}:/tmp/echo_client.py")
     command = ("python3 /tmp/echo_client.py {} 9000 {} /var/log/tcp-echo.log 0.1"
                ).format(address, duration)
@@ -177,17 +292,32 @@ def collect_metrics(attachments, servers, run_output, output, build, manifest):
     per_ut = {}
     for ut, attachment in attachments:
         ut_id = ut["ut_id"]
-        ut_log = _read_log(attachment.container, "ut-agent.log")
-        client_log = _docker("exec", attachment.container, "cat", "/var/log/tcp-echo.log",
-                             check=False).stdout
-        server_log = _docker("exec", servers[ut_id]["name"], "cat", "/var/log/echo-server.log",
-                             check=False).stdout
+        if ZERO_INJECT:
+            # Everything the terminal writes lives in its mounted directory, so
+            # collection reads the host side instead of exec'ing into the container.
+            directory = Path(run_output) / ut_id
+            ut_log = (directory / "ut-agent.log").read_text(errors="replace") \
+                if (directory / "ut-agent.log").is_file() else ""
+            client_log = (directory / "tcp-echo.log").read_text(errors="replace") \
+                if (directory / "tcp-echo.log").is_file() else ""
+            server_path = Path(run_output) / "echo" / "echo-server.log"
+            server_log = server_path.read_text(errors="replace") if server_path.is_file() else ""
+        else:
+            ut_log = _read_log(attachment.container, "ut-agent.log")
+            client_log = _docker("exec", attachment.container, "cat", "/var/log/tcp-echo.log",
+                                 check=False).stdout
+            server_log = _docker("exec", servers[ut_id]["name"], "cat",
+                                 "/var/log/echo-server.log", check=False).stdout
         peers = sorted({json.loads(line)["peer"] for line in server_log.splitlines()
                         if '"accepted"' in line})
         assigned = [line.split("IP assigned by GS:", 1)[1].strip()
                     for line in ut_log.splitlines() if "IP assigned by GS:" in line]
-        (Path(run_output) / ut_id / "tcp-echo.jsonl").write_text(client_log)
-        (Path(run_output) / ut_id / "ut-agent.log").write_text(ut_log)
+        if not ZERO_INJECT:
+            # In zero-injection mode both files are already in the terminal's
+            # mounted directory (written inside the container, root-owned), so
+            # rewriting them from the host would fail with EACCES.
+            (Path(run_output) / ut_id / "tcp-echo.jsonl").write_text(client_log)
+            (Path(run_output) / ut_id / "ut-agent.log").write_text(ut_log)
         events = []
         path = Path(run_output) / ut_id / "attachment.jsonl"
         if path.is_file():
@@ -221,7 +351,9 @@ def collect_metrics(attachments, servers, run_output, output, build, manifest):
             for ut_id in per_ut
         },
     }
-    (output / "observations/metrics-multi.json").write_text(
+    metrics_dir = Path(run_output) / "observations"
+    metrics_dir.mkdir(parents=True, exist_ok=True)
+    (metrics_dir / "metrics-multi.json").write_text(
         json.dumps(metrics, indent=2) + "\n")
     print("Multi-UT metrics: " + json.dumps(metrics, indent=2), flush=True)
     return metrics
@@ -245,20 +377,28 @@ if __name__ == "__main__":
     console = RunConsole(output, run_output, build)
     bundle = runtime_bundle(output)
     servers = {}
+    helper = None
+    precreated = {}
     try:
         console.phase("Deploying {} satellites, {} GS, {} UTs".format(
             build["satellites"], build["ground_stations"], len(manifest["uts"])))
         with deployment:
             console.phase("Containers ready; starting echo endpoints and access links")
-            servers = start_echo_servers(deployment, build, project, manifest)
+            servers = start_echo_servers(deployment, build, project, manifest,
+                                         log_root=run_output / "echo")
             setup_control_links(deployment, manifest)
             setup_data_mesh(deployment, output, manifest)
             if os.environ.get("SKYSEED_AGENTS", "1") == "1":
                 start_node_agents(deployment, output)
+            helper = start_persistent_helper(run_output)
+            precreated = precreate_terminals(deployment, manifest, output, run_output)
             for ut in manifest["uts"]:
                 _docker("exec", ut["anchor_gs"], "sysctl", "-w",
                         "net.netfilter.nf_conntrack_tcp_timeout_established=86400",
                         check=False)
+            container_map = {container["Config"]["Labels"].get(SCENE_ID_LABEL): container
+                             for container in deployment.containers().values()
+                             if container["Config"]["Labels"].get(SCENE_ID_LABEL)}
             with Runner(load_plans(plans), deployment, output=run_output) as runner:
                 console.phase("Runner ready; preparing {} UT attachments".format(
                     len(manifest["uts"])))
@@ -284,18 +424,22 @@ if __name__ == "__main__":
                             extra_ground_ips=(ut["echo_address"],),
                             runtime_bundle=bundle,
                             zone=ut["zone"], ut_id=ut["ut_id"],
+                            precreated=precreated.get(ut["ut_id"]),
+                            containers=container_map,
                             interface="ssut{}".format(ut_index + 1),
                             access_base="169.254.{}.0/30".format(11 + ut_index),
                             execution_file=run_output / "execution.jsonl",
                             zone_schedule=build.get("zone_handover_schedules", {}).get(ut["zone"]),
                             schedule_origin_file=schedule_origin_file))
                         attachments.append((ut, attachment))
-                        start_echo_client(attachment.container, ut["echo_address"])
+                        start_echo_client(attachment.container, ut["echo_address"],
+                                          output=ut_output)
                         threading.Thread(
                             target=follow_attachment,
                             args=(containers[ut["anchor_gs"]],
                                   ut_output / "attachment-state.json",
-                                  mesh[ut["ut_id"]]["links"], ut["pool"]),
+                                  mesh[ut["ut_id"]]["links"],
+                                  ut["service_address"] + "/32" if SLASH32 else ut["pool"]),
                             daemon=True).start()
                     if schedule_origin_file is not None:
                         schedule_origin_file.write_text(
@@ -306,6 +450,7 @@ if __name__ == "__main__":
                     collect_metrics(attachments, servers, run_output, output, build, manifest)
                     console.phase("Releasing runtime resources")
     finally:
+        stop_persistent_helper(helper)
         for server in servers.values():
             _docker("rm", "-f", server["name"], check=False)
         console.close()
