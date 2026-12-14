@@ -658,3 +658,10 @@ SYN_RECV    src=169.254.11.2 dst=10.150.10.10 sport=50638 dport=9000 -> ...
 2. P5 前置（解锁 zone 单 anchor 锁定）：不属于本轮，P5 时一起做。
 3. 千级阻塞三项：只文档化，不评估不实现。
 4. 锚点镜像分装：只确认现状，不改镜像。
+
+### 18.5 锚点镜像 nft 来源（已闭环）
+
+- 部署里所有节点镜像（含锚点 `skyseed-build:1b07029695f1e05f33304088`）逐个测试：`docker run --entrypoint nft <img> --version` 全部 **not found**。
+- `CommandChannel` 启动命令是 `docker run … --entrypoint /usr/sbin/chroot <image> /host <sys.executable> -m skyseed.runner.execution_process`，`/host` 是 `--mount type=bind,source=/,target=/host,readonly`——**宿主根目录**。chroot 之后 `nft` 解析到宿主的 `/usr/sbin/nft`（宿主 nftables v1.0.9）。
+- 结论：**锚点镜像不需要独装 nft**；执行器的 nft 能力依赖**宿主安装 nftables**。千级前若要全容器化执行环境，需要在镜像里补 nftables。
+- 另：`runner.py:358` 的子进程镜像取 `next(iter(deployment.containers()))["Config"]["Image"]`（部署里第一个节点的镜像），不是 `skyseed-build` 标签本身。
