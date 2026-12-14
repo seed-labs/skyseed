@@ -728,3 +728,49 @@ docker run --rm -i --privileged --pid host --network host \
 - `_execute_links` 的 `self._channel.request("apply", …)`（`runner.py:412`）因此会自动抛出，`response["error"]` 在通道层已处理。
 - 定性更正已在 §12 记录：本次根因是**子进程加载了另一份 checkout**（PYTHONPATH），不是"错误被静默吞掉"。
 - 可选增强（非阻塞、未做）：`RuntimeError` 消息里带上命令名与目标，便于定位；不影响正确性。
+
+---
+
+## 21. 容器化影响面清单：相对 main 新增且在执行器运行时路径上的部分（2026-12-14）
+
+**范围**：`git log main..HEAD`（main=5bdb131，HEAD=b9baea7，main 是 HEAD 祖先，36 个提交）→ 只筛"新增 + 执行器运行时路径"。
+
+### 21.1 基准事实
+
+- `git diff main...HEAD`：`src/skyseed/runner/` **全部 13 个文件都是新增**（+2,456 行）。main 上没有 runner 运行时，所以**类 C（main 上已有 + 执行器路径）在执行器这条链上为空**；子进程链上的文件全是类 A。
+- 子进程 import 链（`execution_process.py` →）：
+  - `execution_process.py`（入口）→ `.instruction_executor`
+  - `instruction_executor.py` → `.netlink`（`RouteSocket`）、`.bpf.versions`（`LabelVersions`）→ `.bpf.kernel`
+  - 其它全部是标准库
+- 父进程侧（同属新增但**不在**子进程 import 链）：`runner.py`、`plan_queue.py`、`deployment.py`、`handover_schedule.py`、`examples/**` → 容器化**不需要改它们**（除了 `runner.py:358` 选镜像那一处，属于父进程逻辑）。
+
+### 21.2 影响面表（类 A）
+
+| 文件 / 项 | 为什么在路径上 | 容器化处理方式 |
+|---|---|---|
+| `execution_process.py` 启动路径 | 子进程入口；`sys.executable`（宿主 venv）、`PYTHONPATH` 注入、`_source_file()`/`assert_same_source()` | 改用镜像 `python3`（3.12.3，与宿主一致）；源码用 mount 或镜像安装；不变量按 §21.3 处理 |
+| `skyseed.runner.__init__`（隐式） | `import skyseed.runner.execution_process` 会先执行 `runner/__init__.py` → `from .runner import Runner` → `..pc` → **numpy** | 镜像需装齐依赖（numpy/astropy/sgp4/PyYAML/seedemu），**或**把 `runner/__init__` 改成懒加载（小改动，推荐后者的评估） |
+| `instruction_executor.py` `_apply_nft` | `subprocess.run(["nft", …])` ×2（delete table、`-f -`） | **镜像必须补 `nftables`**（已确认节点镜像无 nft） |
+| `instruction_executor.py` `_apply_nat`（legacy 分支） | `subprocess.run(["iptables-legacy"\|"iptables", …])` | 镜像已有 iptables；若删除 legacy 分支则不需要（保留亦可） |
+| `instruction_executor.py` netns | `os.open("/proc/self/ns/net")`、`os.open(f"/proc/{pid}/ns/net")`、`setns`、读 `/proc/sys/net/ipv4/conf/all/rp_filter` | 保留 `--pid host` + `CAP_SYS_ADMIN`/`CAP_NET_ADMIN`（`--privileged` 兜底）；**不是**二进制/包问题 |
+| `netlink.py` | veth、地址、netem、路由、标签 attach 全部走原始 netlink（socket/struct/ipaddress），**无外部二进制** | 不需要补包；只需 CAP_NET_ADMIN（目标 ns 内） |
+| `bpf/versions.py`、`bpf/kernel.py` | BPF map 操作走 `ctypes` 直接 bpf 系统调用，无 bpftool | 不需要补包；需要 BPF 权限（`--privileged` 可，cap 收紧后需实测 `CAP_BPF`） |
+| `--network host` | 子进程自己 setns 到目标 netns；`--network host` 只影响 `original` 的起点 | 可去掉（待验证） |
+| `/host` bind mount | 只用于 chroot 提供 venv/nft；代码里无其它 `/host` 引用 | 容器化后去掉；若用 mount 源码，改成只挂源码目录 |
+| 文件路径 | 子进程只读 `/proc`；`helper.log` 由父进程写；无 leas/地址文件在子进程路径上 | 子进程不需要 volume；容器 `/tmp` 独立（诊断写 stderr） |
+| `assert_same_source` | 比较子进程与父进程 `skyseed.__file__` | **挂载源码到同路径**：原样有效；**pip 安装**：路径必然不同，改用源码标识（git sha/版本 + dirty），父进程注入、子进程回报 |
+| 新增 import 依赖（Python 包） | 子进程本身只用 stdlib；但传递性 import 拉入 **numpy、astropy、sgp4、PyYAML、seedemu** | runner 镜像必须包含（当前节点镜像没有 numpy，实测 import 失败）；或按上表做懒加载以去掉这层依赖 |
+
+### 21.3 重点确认结论
+
+1. **除 nft 外的外部二进制**：子进程链里 `subprocess` 只出现在 `instruction_executor.py` 的 nft 与 iptables（legacy）两处；`netlink.py`、`bpf/*` 无任何外部命令调用。**除 nft 没有别的宿主二进制依赖**。
+2. **/32 路由 netlink**：纯 Python netlink，不需要容器内额外工具 ✓。
+3. **assert_same_source**：两种源码方案分别处理（见上表）；优先 mount 源码，保持不变量不变。
+4. **新增 import 依赖**：`skyseed.runner.__init__` 的 eager import 会把 `pc`（numpy/astropy/sgp4/yaml/seedemu）带进子进程；节点镜像实测 `import skyseed.runner.execution_process` 失败于 `No module named 'numpy'`。→ runner 镜像装全依赖，或改懒加载。
+5. **隐式宿主路径**：只有 `/proc/<pid>/ns/net`、`/proc/self/ns/net`、`/proc/sys/...`（依赖 `--pid host`），以及 chroot 的 `/host`（可去掉）；没有其它宿主路径或工具。
+
+### 21.4 结论（本轮不改代码）
+
+- 类 A 的镜像/权限/挂载需求集中在四处：**nftables**、**skyseed 依赖（或懒加载）**、**`--pid host` + caps**、**源码挂载/身份校验**。
+- 最小方案：新建 runner 镜像（python3 + skyseed 依赖 + nftables）+ 保留 `--pid host` + mount 源码 + 去掉 `--network host` 与 `/host`。
+- 备选优化：`runner/__init__` 懒加载可把 numpy 等依赖移出子进程镜像；`runner.py:358` 改为专用 runner 镜像。
