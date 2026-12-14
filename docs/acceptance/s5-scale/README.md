@@ -1,7 +1,7 @@
 # S5 · 20 UT 阶段交付说明（对外）
 
 日期：2026-12-14  
-对应代码：Tag `v9.3-s5-20ut-slash32`（分支 `feature/ut` 推送后）  
+对应代码：分支 `feature/ut`；**基准提交 `1bcdb74`**（Tag `v9.3-s5-20ut-slash32`）。Tag 不推送到远端，读远端时以该提交号为准；当前 HEAD 可能在其后仅追加文档提交。  
 配套内部文档：`PHASE1.md`（设计记录/验收细节）、`INVENTORY.md`（成果清单）
 
 ---
@@ -88,12 +88,14 @@ $PY examples/s4_handover/map_live.py   # 打开 http://localhost:8080/pro/map
 
 ## 6. Tag 对应
 
-| Tag | 说明 |
-|---|---|
-| `v9.0-s5-10ut` | 10 UT 零 reconnect |
-| `v9.1-s5-20ut` | 错相 20 UT |
-| `v9.2-s5-20ut-sync` | 真同步 20 UT（旧地址 + 旧 NAT）——**历史对照，非最新基准** |
-| `v9.3-s5-20ut-slash32` | `/32` 地址 + 动态租约 + nft 单条 masquerade——**当前基准** |
+| Tag | commit | 说明 |
+|---|---|---|
+| `v9.0-s5-10ut` | `cd5aaee` | 10 UT 零 reconnect |
+| `v9.1-s5-20ut` | `84006ff` | 错相 20 UT |
+| `v9.2-s5-20ut-sync` | `b591181` | 真同步 20 UT（旧地址 + 旧 NAT）——**历史对照，非最新基准** |
+| `v9.3-s5-20ut-slash32` | `1bcdb74` | `/32` 地址 + 动态租约 + nft 单条 masquerade——**当前基准** |
+
+> Tag 不推送到远端；远端 `feature/ut` 上这些提交都在历史里，按上表 commit 号查找即可。
 
 ---
 
