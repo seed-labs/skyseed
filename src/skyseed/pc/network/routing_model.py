@@ -34,12 +34,17 @@ class GroundStationZoneRoutingModel:
     label_forwarding=False emits destination/exit rules for IP-oriented
     compilation. The algorithm and logical destinations are otherwise shared.
     """
-    def __init__(self, *, ground_stations_per_zone=1, label_forwarding=True, observer=None):
+    def __init__(self, *, ground_stations_per_zone=1, label_forwarding=True, observer=None,
+                 destination_prefixes=()):
         if type(ground_stations_per_zone) is not int or ground_stations_per_zone < 1:
             raise ValueError("ground_stations_per_zone must be a positive integer")
         self.ground_stations_per_zone = ground_stations_per_zone
         self.label_forwarding = label_forwarding
         self.observer = observer
+        # Extra (destination prefix, ground node) pairs routed through the same
+        # label graph as the zone/GS demands.  They model services behind a GS
+        # (for example a terminal's echo server or the GS control address).
+        self.destination_prefixes = tuple(destination_prefixes)
         self._scene = None
         self._labels = {}
         self._next_label = {}
@@ -164,6 +169,11 @@ class GroundStationZoneRoutingModel:
             for ground in grounds:
                 ground_destination = RouteDestination("node", ground)
                 demands.setdefault(ground_destination, (ground, set()))[1].add(serving)
+        transit_destinations = set()
+        for prefix, ground in self.destination_prefixes:
+            destination = RouteDestination("prefix", prefix)
+            transit_destinations.add(destination)
+            demands.setdefault(destination, (ground, set()))[1].update(self._satellites)
         tables = {}
         used_targets = set()
         for destination, (target, sources) in demands.items():
@@ -186,21 +196,24 @@ class GroundStationZoneRoutingModel:
             for node in sorted(required, key=lambda node: (distances[node], node)):
                 table = tables.setdefault(node, {})
                 exit = None if node == target else LogicalExit((node, next_hops[node]), node)
+                mark = {"transit": True} if destination in transit_destinations else {}
                 if self.label_forwarding:
                     downstream = None if exit is None else self._labels[(exit.peer, destination)]
                     if node in receivers:
                         incoming = self._label(node, destination)
                         if exit is None:
-                            rule = ForwardingRule(destination, "pop_deliver", incoming_label=incoming)
+                            rule = ForwardingRule(destination, "pop_deliver", incoming_label=incoming,
+                                                  data=mark)
                         else:
-                            rule = ForwardingRule(destination, "swap", exit, incoming, downstream)
+                            rule = ForwardingRule(destination, "swap", exit, incoming, downstream,
+                                                  data=mark)
                         table[rule.key] = rule
                     if node in sources:
                         if exit is None:
-                            ingress = ForwardingRule(destination, "deliver")
+                            ingress = ForwardingRule(destination, "deliver", data=mark)
                         else:
                             ingress = ForwardingRule(destination, "push", exit,
-                                                     outgoing_label=downstream)
+                                                     outgoing_label=downstream, data=mark)
                         table[ingress.key] = ingress
                 else:
                     rule = ForwardingRule(destination, "deliver" if exit is None else "forward", exit)

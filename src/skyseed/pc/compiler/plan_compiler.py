@@ -114,6 +114,8 @@ class PlanCompiler:
             parameters = {"destination": (rule.destination.kind, rule.destination.identity),
                           "prefix": prefix, "action": rule.action, "kind": kind,
                           "resource": resource, "unavailable": "drop", "data": rule.data}
+            if rule.data.get("transit"):
+                parameters["transit"] = True
             match = ("label", rule.incoming_label) if rule.incoming_label is not None else ("prefix", prefix)
             owner_key = (node_id, match)
             if kind == "withdraw":

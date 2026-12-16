@@ -31,6 +31,19 @@ class TerminalRoutingModel(GroundStationZoneRoutingModel):
         # zone with another anchor is an actual conflict.
         locked.update({zone: (anchor,) for zone, anchor in terminal_anchors.items()})
         self._associations = MappingProxyType(locked)
+        # Services behind the anchoring GS that the labelled data plane must
+        # carry: the terminal's echo server and the GS control address.  Both
+        # live on the GS access network (10.150.<index>.0/24).
+        stations = [node.node_id for node in scene.get_ground_stations()]
+        prefixes = {}
+        for ut in uts:
+            anchor = ut.get("anchor_gs")
+            if not anchor or anchor not in stations:
+                continue
+            index = stations.index(anchor)
+            prefixes["10.150.{}.10/32".format(index)] = anchor
+            prefixes["10.150.{}.254/32".format(index)] = anchor
+        self.destination_prefixes = tuple(prefixes.items())
 
     def ground_station_associations(self, scene):
         """The anchor chosen at bootstrap is permanent for each UT zone."""

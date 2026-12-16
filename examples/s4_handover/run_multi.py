@@ -441,6 +441,21 @@ if __name__ == "__main__":
                                   mesh[ut["ut_id"]]["links"],
                                   ut["service_address"] + "/32" if SLASH32 else ut["pool"]),
                             daemon=True).start()
+                    # Downlink from the anchoring GS must enter the label table:
+                    # replies arrive forwarded on the GS access interface, which
+                    # the locally-generated (iif lo) injection rules never match.
+                    if SLASH32:
+                        downlink_pools = {os.environ.get("SKYSEED_ADDRESS_POOL", "198.19.0.0/16")}
+                    else:
+                        downlink_pools = {ut["pool"] for ut in manifest["uts"]}
+                    for anchor_gs in sorted({ut["anchor_gs"] for ut in manifest["uts"]}):
+                        access_index = next(ut["access_index"] for ut in manifest["uts"]
+                                            if ut["anchor_gs"] == anchor_gs)
+                        for pool in sorted(downlink_pools):
+                            _docker("exec", containers[anchor_gs], "ip", "rule", "add",
+                                    "from", "all", "to", pool,
+                                    "iif", "access{}".format(access_index),
+                                    "lookup", "21331", "pref", "1", check=False)
                     if schedule_origin_file is not None:
                         schedule_origin_file.write_text(
                             json.dumps({"origin": time.monotonic()}) + "\n")

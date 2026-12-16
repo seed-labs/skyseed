@@ -61,7 +61,7 @@ class LabelVersions:
                 local_rules.pop(key, None)
             else:
                 rules[key] = value
-                if parameters["action"] in ("deliver", "pop_deliver"):
+                if parameters["action"] in ("deliver", "pop_deliver") and not parameters.get("transit"):
                     local_rules[key] = parameters["prefix"]
                 else:
                     local_rules.pop(key, None)
