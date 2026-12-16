@@ -826,3 +826,111 @@ per-flow 固定后，新 serving 卫星若不再连该流所选 GS，该流不�
 2. 生成"serving 卫星 → 有序 GS 表"（从现有 `LinkCandidate.propagation_delay_s` 汇总）并写入 manifest 新字段；UT 归属 anchor 仍取其一。
 3. **先不改数据面**：规划层只新增候选/序表数据；在开关下保持单 anchor 路径不变（v9.3 行为不变）。
 4. 验收：重生成 20 UT 场景，zone 有 3 个候选 GS、UT 归属 anchor 是候选之一、manifest 含序表；数据面路径与 v9.3 单 anchor 一致。
+
+## 23. V17：目的前缀进标签面 + 移除静态 mesh（2026-12-16）
+
+**状态：1 UT 标签面验证通过；mesh 已移除；20 UT 新基准见 §23.5**
+
+### 23.0 用户决定（2026-12-16）
+
+- **outage 窗口选 B**：outage 期间接受断流（符合 P5-0“全不可达即断流”），候选集不跨区域兜底。
+- **后续实验先去掉 RegionalGroundOutage**：新增环境变量 `SKYSEED_SKIP_PERTURBATION=1`。`simu.py` 中仅在该变量不为 `"1"` 时调用 `link.set_perturbation_hook(RegionalGroundOutage)`；去掉后 `build.json.perturbation = null`。
+- 去掉扰动后重跑 V16 可达性：**27 个切换点 26 个 3 候选全可达，唯一不可达是 t+0（链路尚未建立）**，与预期一致。
+- v9.3 `run-20261214-170602`（132575 echoes / 0 reconnect / max=1）明确标注为 **静态 mesh 旁路数据，不代表真实数据面**；移除 mesh 后重新定义基准，不再与 v9.3 对比。
+
+### 23.1 改动（V17 第一批）
+
+1. `src/skyseed/pc/network/routing_model.py`：`GroundStationZoneRoutingModel.__init__` 增加 `destination_prefixes=()`；`compute_routes` 对每个 `(prefix, ground)` 生成一个 `RouteDestination("prefix", prefix)` 需求（target=GS、sources=全部卫星），复用现有 BFS/标签分配。
+2. `examples/s4_handover/experiment/ut/routing.py`：`TerminalRoutingModel._prepare_scene` 按 anchor 推导 `10.150.<station_index>.10/32`（echo）与 `10.150.<station_index>.254/32`（GS 控制地址），写入 `destination_prefixes`。
+3. `examples/s4_handover/run_multi.py`：anchor GS 上新增 `ip rule add from all to <UT pool> iif access<index> lookup 21331 pref 1`——回程（echo→UT）是转发流量，原来的注入规则只匹配 `iif lo` 的本机产生流量。
+
+计划编译确认：bpf.plan 出现两组新前缀的 push/swap/pop_deliver；`targets.destinations` 含 `kind=prefix` 的 `10.150.10.10/32`、`10.150.10.254/32`；标签链连续（卫星 push 17 → anchor pop_deliver 17；多跳链也验证过）。
+
+### 23.2 第一次 1 UT 验证失败（已定位、已修）
+
+**现象**：上行 SYN 进了标签表（卫星 `tc -s` 的 `complete_push` 有计数，`ip route get 10.150.10.10 from 198.19.0.10 iif ssut1` → `dev sslocalout table 21331`），但：
+- echo 0 accepted；echo client 5 次 timeout 后持续 `[Errno 111] Connection refused`；
+- anchor conntrack 中 `198.19.0.10` 计数 0（包未到 NAT/转发）；
+- **控制面正常**（`register_sent` → `ip_assigned`）。
+
+**根因（tcpdump + 地址检查）**：anchor 的 `ssidentity` 上出现了 `10.150.10.10/32`——它被当成了 anchor 的**本地地址**；`ip route get 10.150.10.10` → `local ... dev lo`。anchor tcpdump 显示它直接回 RST：`10.150.10.10.9000 > 198.19.0.10.xxxxx: Flags [R.]`，所以 UT 看到 Connection refused。
+来源：`src/skyseed/runner/bpf/versions.py::prepare_node` 对所有 action 为 `deliver`/`pop_deliver` 的规则都会登记 `local_rules`；`instruction_executor.publish` 据此把前缀装到节点的 ssidentity 上（对 GS 身份地址、zone endpoint 是正确的，但“GS 后面的服务地址”不应归 GS 所有）。
+这解释了“控制面通、数据面不通”：两者都走标签面，但 10.150.10.254 是 anchor 自己的地址（本地交付正确），10.150.10.10 被误当成本地地址（应转发到 access10）。
+
+**修复（transit 标记）**：
+- `routing_model.py`：对 `destination_prefixes` 产生的需求，在 ForwardingRule 上写 `data={"transit": True}`。
+- `plan_compiler.py`：把 `rule.data["transit"]` 提升为规则参数 `"transit": true`（`data` 在 plan_queue 会被剥掉，不能作载体）。
+- `runner/bpf/versions.py::prepare_node`：`deliver/pop_deliver` 且 `transit=true` 时不登记 `local_rules`（不装本地地址），pop 后交 IP 栈按 FIB 转发（anchor 主表有 `10.150.10.0/24 dev access10`）。
+- 未改 BPF 程序本身。
+
+**修复后 1 UT 验证通过**（含 mesh → 随后去 mesh 两次）：
+- `run-20261216-170724`（已无 mesh）：echos 61 / timeout 5（启动瞬态）/ reconnect 0；echo server accepted 1；
+- anchor `ssidentity` 不再有 `10.150.10.10/32`；anchor 有 `to 198.19.0.0/16 iif access10 lookup 21331`；
+- 控制地址注册链路正常。
+
+### 23.3 移除静态 mesh
+
+- `run_multi.py`：删除 `mesh_address`、`setup_data_mesh`、`follow_attachment`、`mesh.json/mesh-map.json` 读取与 watcher 线程；保留控制 veth、echo server、回程 ip rule。
+- `run.py`：删除 `setup_data_mesh`、`follow_attachment`；回程改由既有 `setup_data_path` 线程（anchor 主表 `pool via sslocalout`）承担。
+- 删除 `examples/s4_handover/experiment/ut/setup_data_mesh.py`、`tests/ut/test_mesh_address.py`。
+- `git grep` 确认 `examples/`、`tests/`、`src/` 中已无 `setup_data_mesh` / `follow_attachment` / `mesh-map` / `mesh_address` 残留（文档中的历史描述除外，后续清理）。
+- 不需要重建场景或重跑 simu 才使 mesh 失效；mesh 只是运行时 veth/路由，计划的标签规则不变。
+
+### 23.4 数据面证据（1 UT，无 mesh）
+
+- 卫星：`ip route get 10.150.10.10 from 198.19.0.10 iif ssut1` → `via 169.254.0.1 dev sslocalout table 21331`；BPF `decide`/`needs_push`/`mpls push`/`complete_push` 挂载且有计数。
+- anchor：回程 `from all to 198.19.0.0/16 iif access10 lookup 21331`；`10.150.10.10/32` 路由在表 21331（注入）且不再本地绑定；echo server 收到连接并被接受。
+- 计划：`10.150.10.10/32`、`10.150.10.254/32` 的 push/swap/pop_deliver 规则存在；transit 标记 10 行（两前缀 × 各节点）。
+
+### 23.5 20 UT 新基准（无 mesh、无 perturbation）
+
+**`run-20261216-171053`，run_multi rc=0**（20 UT 同 zone `zone-b18-c016`、anchor `starlink-gateway-ba263972df57`、echo 10.150.10.10）。
+
+| 指标 | 新基准 | v9.3（静态 mesh 旁路，已废弃） |
+|---|---|---|
+| echoes（总） | **118,537** | 132,575 |
+| 有效吞吐（首个 echo 到最后一个事件） | **20 UT 均 10.00/s**（总有效区间 11,853.8 s，聚合 10.00/s） | ~10/s 量级 |
+| per-UT echoes | 5,898–5,960 | — |
+| per-UT echo 日志跨度（含启动等待） | 599.9–732.5 s（启动错开） | — |
+| reconnect | **0**（20 UT 均为 0） | 1 |
+| timeout（总） | 731，**全部发生在启动期**（首个 echo 之前） | — |
+| 切换期 timeout | **0**（全部 20 UT） | — |
+| max_consecutive_timeouts | 68（启动期；切换期 0） | 1（当日口径） |
+| all_registered / all_attached | **20/20 / 20/20** | 20/20 |
+
+- 启动期 timeout 分布：ut1 68 → ut20 5，按 UT 启动顺序递减，原因是 echo client 在 attachment 建立后立即启动，而标签/前缀注入在计划应用后才就绪；这是启动瞬态，不是切换指标（切换期 timeout=0、reconnect=0）。后续可把 echo client 启动挪到 first-plan-ready 之后，使启动期 timeout 归零。
+- 结论：**去除静态 mesh + 目的前缀进标签面后，20 UT 场景在 27 个切换点中全部保持连接（切换期 0 timeout / 0 reconnect）；新基准不再与 v9.3 静态 mesh 数据可比。**
+- 本轮未加回 RegionalGroundOutage；outage 语义按用户决定 B（窗口内接受断流）。
+
+### 23.5.1 三个差异确认（2026-12-16，只读；两版同口径）
+
+统计方式（v9.3 / v9.4 一致）：从 `tcp-echo.log` 统计；**startup = 首个 `echo` 之前**，**切换窗口 = 首个 `echo` 之后**；除特别说明外使用全量日志；`metrics-multi.json` 是 `collect_metrics` 在收尾前的快照，略小于全量日志。
+
+1. **731 个启动期 timeout = 等首条计划生效，不是路径故障。**
+   - 731 个全部在首个 echo 之前；启动跨度和 1472.6 s ≈ 731 × 2 s；有效区间 11853.8 s，有效吞吐 10.00/s。
+   - 时间线（monotonic）：runner ready=1140.63；ut1 echo start=1148.60 … ut20 echo start=1274.97（attachment 串行创建期间 echo 已启动）；首条 plan `prepared`=1275.08；首条 route 生效=1280.81；所有 UT 首个 echo=1284.9–1285.8。
+   - 结论：echo 在首条 route（前缀注入 / BPF 表）生效前就开始尝试；v9.3 的 mesh 路径建好即通，所以 v9.3 只有 14 个启动 timeout（0–1/UT，启动跨度 0–2 s）。**属合理启动开销，不是路径建立缺陷**；可选优化：等首条 route 生效后再启动 echo client，使启动 timeout 归零。
+2. **切换期 timeout=0：口径与 v9.3 一致；v9.3 也是 0，不是 20。**
+   - v9.3 全量：14 个 timeout，**全为 startup**（0–1/UT），mid=0；v9.4：731 startup，mid=0。两版的切换期 timeout 都为 0，切换不丢包并非相对 v9.3 的新改善；变化只在启动等待。
+3. **`max_consecutive=0` 只在切换窗口成立，整体口径不是 0。**
+   - v9.4 整体（含 startup）= **68**（ut1 的启动连续 timeout），切换窗口=0；v9.3 整体=**1**（startup），切换窗口=0。统计方式没变；对外必须写明“切换窗口 max_consecutive=0；整体=68（启动期）”。
+4. **echoes 差：与 v9.3 同口径约 −11.0%，不是稳态退化。**
+   - 全量日志：v9.3`133,222` vs v9.4`118,537`（−11.0%）；metrics 快照：`132,575` vs `117,887`（−11.1%）。用户看到的 10.6% 是“v9.4 全量日志 vs v9.3 metrics 快照”的混用口径。
+   - 原因：v9.3 总有效区间 13,280.0 s、速率 10.0318/s；v9.4 有效区间 11,853.8 s、速率 9.9999/s。启动等待增加约 1,426 s（731×2 s≈1,462 s），稳态速率基本不变（−0.3%）。
+   - 基准说明：本文 §23.5 与 README 以全量日志 `118,537` 为准，并注明 metrics 快照 `117,887`；后续对比必须同口径。
+
+### 23.6 当前状态
+
+- 工作树未提交（用户要求先不提交）：`src/skyseed/pc/network/routing_model.py`、`src/skyseed/pc/compiler/plan_compiler.py`、`src/skyseed/runner/bpf/versions.py`、`examples/s4_handover/run_multi.py`、`run.py`、`simu.py`、`experiment/ut/routing.py`、`docs/acceptance/s5-scale/PHASE1.md`；删除 `setup_data_mesh.py`、`tests/ut/test_mesh_address.py`。
+- 计划已按“无 perturbation + transit + 目的前缀”重建；`s5out-32zero/plans` 为当前计划。
+- 清掉了输出目录里遗留的旧 `agents/mesh.json`、`agents/mesh-map.json`（新代码不再生成）。
+- 验证路径：**run_multi.py** 的 1 UT（有/无 mesh 各一次）与 20 UT 基准；**run.py（legacy 单 UT S4 demo）仅做了删除 mesh 的代码改动，尚未重跑验证**（回程改走 `setup_data_path` 线程）。
+- 测试：与本次改动直接相关的 `tests/unit/network/test_routing.py`、`tests/unit/examples/test_terminal_routing.py`、`tests/unit/compiler` 共 23 passed / 7 skipped。全量 `tests/unit tests/ut` 为 14 failed / 387 passed / 8 skipped；失败项均为本分支既有问题（如 address_pool 期望旧地址、NAT 默认 backend、attachment `docker inspect` 参数、packaging、S4 scene 参数），与 §23 改动无关，未在本轮处理。
+- `.probe/v17-label-prefix-attempt.diff` 保留第一次失败尝试的原始补丁（仅供参考；后续修复已在其上叠加）。
+- 参考：`origin/development` 的 S4 例子里 `attachment.py` 本来就没有静态 mesh，UT↔GS 直接用标签面（目的地址是 GS 自己的身份地址，交付到本机正确），所以开发版能稳定切换；S5 引入“GS 后面的 echo 服务”后，把该服务地址误当 GS 本地地址才暴露了本次问题。
+
+### 23.7 下一步
+
+1. 20 UT 基准结果填入 §23.5；确定新基准的 echoes/duration、max_consecutive_timeouts、reconnect 口径。
+2. V13/V14：多目的 + GS→目的度量 + 多宿主配置（P5-1 前置）。
+3. 再决定是否加回 RegionalGroundOutage；outage 语义按 B（断流）。
