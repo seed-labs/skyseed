@@ -1,0 +1,49 @@
+constellation: S5
+num_uts: 20
+require_distinct_anchors: false
+locations:
+  - [50.8, -3.2]
+  - [50.8, -2.8]
+  - [50.8, -2.4]
+  - [50.8, -2.0]
+  - [51.0, -3.0]
+  - [51.0, -2.6]
+  - [51.0, -2.2]
+  - [51.0, -1.8]
+  - [51.2, -3.2]
+  - [51.2, -2.8]
+  - [51.2, -2.4]
+  - [51.2, -2.0]
+  - [51.4, -3.0]
+  - [51.4, -2.6]
+  - [51.4, -2.2]
+  - [51.4, -1.8]
+  - [51.6, -3.2]
+  - [51.6, -2.8]
+  - [51.6, -2.4]
+  - [51.6, -2.0]
+period_s: 1200
+ut_pool: 192.0.2.0/19
+duration: 600
+# V13/V14: one prefix may be served by one GS (single-homed) or several
+# (multi-homed).  latency_ms is the static GS-to-destination metric used by
+# the later destination-prefix candidate ordering.
+destinations:
+  - name: echo-anchor
+    prefix: 10.150.10.10/32
+    hosts:
+      - {gs: starlink-gateway-ba263972df57, latency_ms: 5.0}
+  - name: echo-candidate-west
+    prefix: 10.150.15.10/32
+    hosts:
+      - {gs: starlink-gateway-043377894d8f, latency_ms: 6.0}
+  - name: echo-candidate-east
+    prefix: 10.150.16.10/32
+    hosts:
+      - {gs: starlink-gateway-6be24a15fc6d, latency_ms: 7.0}
+  - name: service-anycast
+    prefix: 10.170.0.10/32
+    hosts:
+      - {gs: starlink-gateway-ba263972df57, latency_ms: 4.0}
+      - {gs: starlink-gateway-043377894d8f, latency_ms: 9.0}
+      - {gs: starlink-gateway-6be24a15fc6d, latency_ms: 14.0}

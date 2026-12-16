@@ -323,9 +323,11 @@ def full_configs(scene, output: Path):
             **({"candidates": list(candidates_by_zone.get(ut["zone"], ()))}
                if multi_gs else {}),
         })
+    destinations = experiment.get("destinations") or []
     manifest = {
         "mode": "full",
         "uts": manifest_uts,
+        **({"destinations": destinations} if destinations else {}),
         "satellite": manifest_uts[0]["satellite"],
         "anchor_gs": manifest_uts[0]["anchor_gs"],
         "anchor_control": manifest_uts[0]["anchor_control"],

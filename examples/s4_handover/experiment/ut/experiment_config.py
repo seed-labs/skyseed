@@ -8,6 +8,11 @@ from pathlib import Path
 
 import yaml
 
+try:
+    from experiment.ut.destinations import validate_destinations
+except ImportError:  # direct execution with the package directory on sys.path
+    from destinations import validate_destinations
+
 HERE = Path(__file__).resolve().parents[2]          # examples/s4_handover
 ROOT = Path(__file__).resolve().parents[4]          # repository root
 DEFAULT_LOCATIONS = [(26.2, -4.2), (40.0, -74.0), (35.6, 139.7)]
@@ -19,6 +24,7 @@ DEFAULTS = {
     "ut_pool": "192.0.2.0/22",
     "duration": 600,
     "require_distinct_anchors": True,
+    "destinations": [],
 }
 
 
@@ -99,6 +105,7 @@ def load_experiment_config(path=None):
         "duration": int(data["duration"]),
         "require_distinct_anchors": bool(data.get("require_distinct_anchors", True)),
         "ut_pools": [str(subnet) for subnet in subnets[:num_uts]],
+        "destinations": validate_destinations(data.get("destinations") or []),
     })
     data.pop("_path", None)
     return data

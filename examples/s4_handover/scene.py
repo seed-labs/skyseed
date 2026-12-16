@@ -122,6 +122,7 @@ def build_scene(shells=None, config=None):
             "UT{} ({:.4f}, {:.4f})".format(index + 1, latitude, longitude)
             for index, (latitude, longitude) in enumerate(locations)),
         "ground_station_source": "data/starlink/ground_stations.yaml, frozen 2026-08-25",
+        "destinations": config.get("destinations", []),
     }})
     scene.create_constellation("Starlink")
     for name in shells:
