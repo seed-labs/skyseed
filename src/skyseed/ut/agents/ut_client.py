@@ -46,6 +46,7 @@ class UTAgent:
         self.state = "IDLE"
         self.session = None
         self.service_address = None
+        self.candidates = []
         self.serving = config["default_satellite"]
         self.handover = None
         self.target = None
@@ -282,6 +283,11 @@ class UTAgent:
         print("IP assigned by GS: {}".format(self.service_address), flush=True)
         self.log("ip_assigned", by="gs", session=self.session,
                  service_address=self.service_address)
+        candidates = payload.get("candidates")
+        if candidates is not None:
+            self.candidates = list(candidates)
+            self.log("candidates_received", session=self.session,
+                     candidates=",".join(self.candidates))
         # The service address lives on a dummy so it survives link changes.
         self._run("ip link add svc type dummy 2>/dev/null || true")
         self._run("ip addr replace {}/32 dev svc".format(self.service_address))

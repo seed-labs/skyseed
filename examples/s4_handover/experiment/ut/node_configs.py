@@ -168,6 +168,15 @@ def full_configs(scene, output: Path):
                                               ut["anchor_gs"]))
     satellites = sorted(node.node_id for node in scene.get_satellites())
     grounds = sorted(node.node_id for node in scene.get_ground_stations())
+    multi_gs = os.environ.get("SKYSEED_MULTI_GS") == "1"
+    candidates_by_zone = {}
+    if multi_gs:
+        from skyseed.pc.network import GroundStationZoneRoutingModel
+        from experiment.ut.routing import zone_candidates
+        base = GroundStationZoneRoutingModel(
+            ground_stations_per_zone=int(os.environ.get("SKYSEED_ANCHORS_PER_ZONE", "3"))
+        ).ground_station_associations(scene)
+        candidates_by_zone = zone_candidates(base, uts)
     key = secrets.token_hex(32)
     labels = {(satellite, ut["ut_id"]): 100 + index * 10 + ut_index
               for index, satellite in enumerate(satellites)
@@ -272,6 +281,13 @@ def full_configs(scene, output: Path):
             "address_pool": {"prefix": primary["pool"], "first": 10, "last": 250},
         }
 
+    if multi_gs:
+        for ground, configuration in ground_configs.items():
+            anchored = [ut for ut in uts if ut["anchor_gs"] == ground]
+            configuration["candidates"] = {
+                ut["ut_id"]: list(candidates_by_zone.get(ut["zone"], ()))
+                for ut in anchored}
+
     if os.environ.get("SKYSEED_ADDRESS_MODE") == "slash32":
         # The address is dynamic, but it must stay inside the terminal's own
         # carved /24: older pool-based routing rules match that /24, and giving
@@ -304,6 +320,8 @@ def full_configs(scene, output: Path):
             "access_index": station_ids.index(ut["anchor_gs"]),
             "echo_address": "10.150.{}.10".format(station_ids.index(ut["anchor_gs"])),
             "satellites": satellites_in_use,
+            **({"candidates": list(candidates_by_zone.get(ut["zone"], ()))}
+               if multi_gs else {}),
         })
     manifest = {
         "mode": "full",

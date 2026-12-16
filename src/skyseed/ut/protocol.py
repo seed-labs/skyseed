@@ -136,6 +136,12 @@ def decode(data: bytes | str) -> dict[str, Any]:
             raise ProtocolError(
                 "{} is missing payload field {!r}".format(message_type, field))
 
+    if message_type == OFFER and "candidates" in payload:
+        candidates = payload["candidates"]
+        if (not isinstance(candidates, list) or not candidates
+                or not all(isinstance(item, str) and item for item in candidates)):
+            raise ProtocolError("OFFER candidates must be a non-empty list of GS ids")
+
     if message_type in HANDOVER_REQUIRED:
         handover = message.get("handover")
         if not isinstance(handover, str) or not handover:

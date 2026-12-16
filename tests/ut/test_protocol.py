@@ -61,6 +61,22 @@ def test_handover_messages_require_a_handover_id():
         protocol.decode(protocol.encode(message))
 
 
+def test_offer_candidates_are_optional_and_validated():
+    base = {"session": "s-1", "service_address": "10.64.1.10"}
+    plain = protocol.build(protocol.OFFER, "ut1", base)
+    assert protocol.decode(protocol.encode(plain))["payload"] == base
+
+    carried = protocol.build(protocol.OFFER, "ut1",
+                             {**base, "candidates": ["gs-a", "gs-b", "gs-c"]})
+    decoded = protocol.decode(protocol.encode(carried))
+    assert decoded["payload"]["candidates"] == ["gs-a", "gs-b", "gs-c"]
+
+    for bad in ("gs-a", [], [""], ["gs-a", 2], {"gs": "a"}):
+        message = protocol.build(protocol.OFFER, "ut1", {**base, "candidates": bad})
+        with pytest.raises(ProtocolError):
+            protocol.decode(protocol.encode(message))
+
+
 def test_bad_attempt_is_rejected():
     message = protocol.build(protocol.READY, "ut1", {"session": "s-1", "lease_expiry": 1})
     message["attempt"] = 0

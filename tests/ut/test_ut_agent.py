@@ -83,6 +83,15 @@ def test_register_goes_to_the_gs_control_address(agent):
     assert message["payload"]["zone"] == "zone-a"
 
 
+def test_offer_stores_candidates(agent):
+    agent.on_offer(
+        protocol.build(protocol.OFFER, "ut1",
+                       {"session": "s-1", "service_address": "10.64.1.10",
+                        "candidates": ["gs-a", "gs-b", "gs-c"]}, attempt=1),
+        ("10.2.0.254", 9100))
+    assert agent.candidates == ["gs-a", "gs-b", "gs-c"]
+
+
 def test_offer_configures_the_service_address_and_confirms(agent):
     agent.register()
     agent.on_offer(

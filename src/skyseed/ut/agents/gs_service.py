@@ -148,13 +148,17 @@ class GSService:
             "lease_expiry": self._clock() + float(self.config["lease_seconds"]),
         }
         self.log("registered", ut=ut, session=session_id, serving=serving)
-        return self._reply(message, protocol.OFFER, {
+        payload = {
             "session": session_id,
             "service_address": service,
             "lease_seconds": self.config["lease_seconds"],
             "sat": serving,
             "label_down": satellite["label"],
-        })
+        }
+        candidates = (self.config.get("candidates") or {}).get(ut)
+        if candidates:
+            payload["candidates"] = list(candidates)
+        return self._reply(message, protocol.OFFER, payload)
 
     def on_confirm(self, message):
         ut = message["ut"]

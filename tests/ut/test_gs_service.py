@@ -118,6 +118,14 @@ def test_register_hands_out_session_and_label(gs):
     assert gs.sessions["ut1"]["serving"] == "s1"
 
 
+def test_offer_carries_candidates_only_when_configured(gs):
+    plain = register(gs)
+    assert "candidates" not in plain["payload"]
+    gs.config["candidates"] = {"ut1": ["gs-a", "gs-b", "gs-c"]}
+    offer = register(gs)
+    assert offer["payload"]["candidates"] == ["gs-a", "gs-b", "gs-c"]
+
+
 def test_confirm_returns_ready(gs):
     register(gs)
     ready = gs.on_confirm(
