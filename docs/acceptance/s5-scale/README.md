@@ -81,8 +81,8 @@ $PY examples/s4_handover/map_live.py   # 打开 http://localhost:8080/pro/map
 - **启动期 timeout**：v9.4 的 731 个 timeout 全部发生在首个 echo 之前（等待首条计划/标签面生效），不是切换丢包；切换窗口 timeout=0。可选优化是等首条 route 生效后再启动 echo client。
 - **千级阻塞**（bpf.plan / 串行启动 / 多 GS 候选）仅文档化、待评估（§16.4）。
 - **run.py（legacy S4 单 UT demo）**：移除 mesh 的代码改动已提交，但未重跑验证（本轮验证均走 `run_multi.py`）。
-- **P5-1 UT 侧运行时代码**：预创建 UT 容器运行 `skyseed-ut:latest` 镜像内烘焙的 agent（ZERO_INJECT 下不同步 runtime bundle）；UT 保存候选表的代码/单测/真实配置 OFFER 检查已做，运行时 `candidates_received` 需重建该镜像后才能观察到。
-- **V13/V14**：目前是数据层（目的前缀 → 可达 GS + 每 GS 延迟、单/多宿主标注）与校验；多个运行时 echo server 与同前缀多 GS 数据面尚未接线。
+- **P5-1 UT 侧运行时代码**：已重建 `skyseed-ut:latest`，`run-20261216-194716` 的 `ut-agent.log` 已出现 `candidates_received`（3 个候选）；4 候选（anchor 不在 top3）的逻辑支持但未实测。
+- **V13/V14**：目前是数据层（目的前缀 → 可达 GS + 每 GS 延迟、单/多宿主标注）与校验，序表生成（`agents/destination-orderings.json`，见 `PHASE1.md` §25）；多个运行时 echo server 与同前缀多 GS 数据面尚未接线。
 - **v9.4 当前仍是单 anchor 归属**：候选集扩到 3/4 个 GS、注册 OFFER 的 candidates 由后续 P5-1 落地；per-目的选 GS 属于 P5 后续。
 - 观测窗口与 echo 时长：`total_echoes` 受窗口影响，对比必须归一化。
 
@@ -93,7 +93,7 @@ $PY examples/s4_handover/map_live.py   # 打开 http://localhost:8080/pro/map
 | 项 | 状态 |
 |---|---|
 | 全局 `/32` 租约池 | 暂停（规划层 zone 规则 × per-UT `/32` push 冲突，§17） |
-| P5（多 GS / per-flow） | P5-0 前置完成；**P5-1 候选解锁 + 注册 OFFER candidates 完成（§24）**；序表生成与 per-目的数据面待做 |
+| P5（多 GS / per-flow） | P5-0 前置完成；**P5-1 候选解锁 + 注册 OFFER candidates 完成（§24）；UT 侧 candidates_received 运行时闭环、序表生成完成（§25）**；per-目的数据面待做 |
 | V13/V14 多目的/多宿主 | 静态目的表 + 延迟配置 + 校验完成（§24）；运行时多宿主未接线 |
 | P2 邻居表 | 暂缓（触发条件见 §4） |
 | 容器化执行环境 | 仅检查与影响面分析（§19/§21），未改代码 |

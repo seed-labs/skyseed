@@ -997,3 +997,47 @@ per-flow 固定后，新 serving 卫星若不再连该流所选 GS，该流不�
 2. 用 V13/V14 静态表生成“目的前缀 → 候选 GS 排序”，并与 zone 候选集求交；再进入 per-目的选 GS 的数据面实现（P5-2/3）。
 3. 运行时多目的 echo server + 多宿主前缀支持。
 4. 评估加回 RegionalGroundOutage（outage 语义 B）。
+
+## 25. P5-1 运行时闭环与序表生成（2026-12-16 晚）
+
+**状态：UT 侧 candidates_received 运行时闭环；序表（目的前缀 → 候选 GS 排序）生成并接入 simu；per-目的数据面仍未接**
+
+### 25.1 UT 镜像重建与 candidates_received 闭环
+
+- 用 `.probe/build_m2_images.sh` 重建 `skyseed-ut:latest`（BASE `s5-node-test:latest`，当前镜像 `d3cd364a38d6`）和 `skyseed-echo:latest`；该脚本把当前 `src/skyseed/ut/*.py` 与 `agents/*.py` 烘焙进镜像。
+- 重新生成 multi-on 计划（`SKYSEED_MULTI_GS=1`、`SKYSEED_SKIP_PERTURBATION=1`）并跑 1 UT（`SKYSEED_ONLY_UT=ut1`，`run-20261216-194716`，project `s537`）：
+  - echoes 70 / reconnect 0；
+  - `ut-agent.log` 出现：`candidates_received candidates=starlink-gateway-ba263972df57,starlink-gateway-043377894d8f,starlink-gateway-6be24a15fc6d ...`；
+  - UT 容器内 `ut_client.py` 确认含 `self.candidates` / `payload.get("candidates")` 代码。
+- **P5-1 UT 侧运行时验证闭环**。此前“UT 日志没有 candidates_received”的原因确认为 UT 镜像为旧烘焙版本；重建即可。
+- 仍记录一项：候选集为 4 个的情况（anchor 不在 zone top3）逻辑已支持但当前 20 UT 场景未产生（anchor 在 top3 内），未实测。
+
+### 25.2 序表生成（目的前缀 → 候选 GS 排序）
+
+**实现**：
+- 新模块 `examples/s4_handover/experiment/ut/orderings.py`：
+  - `link_graph(link_state)`：把链路状态拆成卫星-卫星邻接、GS→卫星邻接；
+  - `reachable_grounds(link_state, serving, candidates)`：从 serving 卫星在卫星图上 BFS，返回候选 GS 中其 feeder 属于该连通分量的；
+  - `serving_at(events, seconds)`：按 zone handover schedule 取当前服务卫星；
+  - `build_orderings(scene, link_plans, network, build, per_zone)`：
+    - 候选集 = P5-1 定义的 zone nearest top3 ∪ anchors（去重）；
+    - 样本时间 = execution_link 计划记录边界 ∪ zone 交接点；
+    - 每个样本计算 `reachable_candidates`（ISL 动态过滤），再对每个目的前缀输出 `order` = 候选中可 Reach 的 hosts（hosts 已按 latency 排序）；
+    - 附带 `latencies`（prefix → {gs: latency_ms}）；
+  - `save_orderings` 写 `agents/destination-orderings.json`；CLI 入口可用 `SKYSEED_OUTPUT=... python examples/.../orderings.py`。
+- `destinations.py` 新增 `order_destinations(table, candidates, reachable)`，复用 `latency_map` 的排序；
+- `simu.py` 接入：场景 `experiment.destinations` 非空时，在 `save_configs` 之后自动生成序表（避免 `save_configs` 清理 `agents/*.json`）；
+- 单元测试：`tests/unit/examples/test_destinations.py` 增加延迟/候选/reachability 过滤与 ISL 连通分量测试，4 passed。
+
+**验证（在 V13/V14 场景 `s5scene-dest` 上）**：
+- simu 自动输出：`Destination orderings: 4 prefixes -> .../agents/destination-orderings.json`；
+- 文件：4 个目的前缀、zone 候选 3 个、35 个样本；每个样本的 `order` 长度随可达性变化；
+- 样本 `t=10s` 起 34/35 个样本 3 候选全可达；仅 `t=0` 为 0（启动瞬态，与 V16 一致）；无 partial 样本（无 perturbation 时）；
+- 例（t=10s）：`10.150.10.10/32 → [ba263972df57]`、`10.150.15.10/32 → [043377894d8f]`、`10.150.16.10/32 → [6be24a15fc6d]`、`10.170.0.10/32 → [ba263972df57, 043377894d8f, 6be24a15fc6d]`（按 4/9/14 ms）。
+- 未做但已明确：数据面 per-目的选 GS（卫星按表选最前可达 GS、压标签、转发）；运行时 4 个 echo server 与多宿主目的；4 候选实测。
+
+### 25.3 当前状态与下一步
+
+- 本轮改动：`destinations.py`（order_destinations）、`orderings.py`（新）、`simu.py`（自动生成序表）、`test_destinations.py`；未改数据面。
+- 下一阶段：把序表与 per-目的选 GS 接入卫星数据面（P5-2/3），并做 `SKYSEED_MULTI_GS=1` 下 4 目的（含三宿主 10.170.0.10）运行时验证；之后评估加回 RegionalGroundOutage。
+- 环境产物：UT/echo 镜像已重建；`s5out-32zero` 当前为 **multi-on** 计划/config（`run-20261216-194716` 之后）；`s5scene-dest` 为 V13/V14 场景与序表输出。
