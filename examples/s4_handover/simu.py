@@ -186,6 +186,15 @@ if __name__ == "__main__":
         manifest = save_configs(output, generated)
         print("      {} configs -> {}".format(
             len(generated["configs"]), manifest), flush=True)
+    if scene.data["experiment"].get("destinations"):
+        from experiment.ut.orderings import build_orderings, save_orderings
+        build_summary = json.loads((output / "build.json").read_text())
+        orderings = build_orderings(
+            scene, link.execution_plans, network, build_summary,
+            per_zone=network.routing_model.ground_stations_per_zone)
+        path = save_orderings(output, orderings)
+        print("Destination orderings: {} prefixes -> {}".format(
+            len(orderings.get("destinations", [])), path), flush=True)
     print(
         f"Finished in {perf_counter() - started:.1f}s. "
         f"Plans saved: {output / 'plans'}; run view.py to inspect them.",

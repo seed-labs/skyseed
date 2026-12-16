@@ -79,6 +79,15 @@ def latency_map(table):
             for entry in table}
 
 
+def order_destinations(table, candidates, reachable=None):
+    """Order each destination's hosts by latency, filtered by candidate/reachable GSs."""
+    candidates = set(candidates)
+    allowed = candidates if reachable is None else set(reachable)
+    return {entry["prefix"]: [host["gs"] for host in entry["hosts"]
+                              if host["gs"] in candidates and host["gs"] in allowed]
+            for entry in table}
+
+
 def classification(table):
     """Count single- and multi-homed destinations for acceptance checks."""
     multi = [entry for entry in table if entry["multi_hosted"]]

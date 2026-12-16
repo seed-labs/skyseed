@@ -6,8 +6,10 @@ from pathlib import Path
 
 import pytest
 
-from experiment.ut.destinations import classification, latency_map, validate_destinations
+from experiment.ut.destinations import (classification, latency_map, order_destinations,
+                                       validate_destinations)
 from experiment.ut.experiment_config import load_experiment_config
+from experiment.ut.orderings import reachable_grounds
 
 ROOT = Path(__file__).resolve().parents[3]
 
@@ -33,6 +35,31 @@ def test_20zone_destination_table_is_single_and_multi_homed():
         "starlink-gateway-043377894d8f": 9.0,
         "starlink-gateway-6be24a15fc6d": 14.0,
     }
+
+
+def test_order_destinations_uses_latency_and_reachability():
+    table = validate_destinations([{"prefix": "10.0.0.1/32", "hosts": [
+        {"gs": "g1", "latency_ms": 5}, {"gs": "g2", "latency_ms": 2},
+        {"gs": "g3", "latency_ms": 1}]}])
+    assert order_destinations(table, ["g1", "g2", "g3"]) == {
+        "10.0.0.1/32": ["g3", "g2", "g1"]}
+    assert order_destinations(table, ["g1", "g2"]) == {
+        "10.0.0.1/32": ["g2", "g1"]}
+    assert order_destinations(table, ["g1", "g2", "g3"], reachable=["g1", "g3"]) == {
+        "10.0.0.1/32": ["g3", "g1"]}
+
+
+def test_reachable_grounds_uses_the_serving_satellite_component():
+    links = [
+        ("orbit-satellite-a", "orbit-satellite-b"),
+        ("orbit-satellite-b", "starlink-gateway-g1"),
+        ("orbit-satellite-c", "starlink-gateway-g2"),
+    ]
+    candidates = ["starlink-gateway-g1", "starlink-gateway-g2"]
+    assert reachable_grounds(links, "orbit-satellite-a", candidates) == [
+        "starlink-gateway-g1"]
+    assert reachable_grounds(links, "orbit-satellite-c", candidates) == [
+        "starlink-gateway-g2"]
 
 
 def test_bad_destination_tables_are_rejected():
