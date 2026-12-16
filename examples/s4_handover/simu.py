@@ -58,7 +58,8 @@ if __name__ == "__main__":
     # Example extensions: UT ingress classification and a regional GS outage.
     network.set_routing_hook(TerminalRoutingModel, model_options={
         "ground_stations_per_zone": ANCHORS_PER_ZONE, "observer": route_evaluations.append})
-    link.set_perturbation_hook(RegionalGroundOutage)
+    if os.environ.get("SKYSEED_SKIP_PERTURBATION") != "1":
+        link.set_perturbation_hook(RegionalGroundOutage)
 
     duration = int(os.environ.get("SKYSEED_DURATION",
                                  str(scene.data["experiment"].get("duration", 600))))
