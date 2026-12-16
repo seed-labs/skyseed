@@ -301,10 +301,10 @@ def start_node_agents(deployment, output):
 def setup_data_path(deployment, manifest, timeout=120.0):
     """Teach the anchor's kernel how to send terminal replies into the labels.
 
-    The mesh script gives every satellite a static uplink; the return direction
-    is the compiled label path, entered through the Runner's local-injection
-    veth.  A forwarded NAT reply is not locally originated, so it needs this
-    ordinary route instead of the Runner's ``iif lo`` policy rule.
+    The return direction is the compiled label path, entered through the
+    Runner's local-injection veth.  A forwarded NAT reply is not locally
+    originated, so it needs this ordinary route instead of the Runner's
+    ``iif lo`` policy rule.
     """
     by_scene = {}
     for container in deployment.containers().values():
@@ -358,71 +358,6 @@ def setup_control_link(deployment, manifest):
     print("Control link ssctl0 10.99.0.1 <-> ssctl1 10.99.0.2", flush=True)
 
 
-def setup_data_mesh(deployment, output):
-    """One static uplink veth per satellite to the anchor (see the script)."""
-    by_scene = {}
-    for container in deployment.containers().values():
-        identity = container["Config"]["Labels"].get(SCENE_ID_LABEL)
-        if identity is not None:
-            by_scene[identity] = container
-    manifest = json.loads((Path(output) / "agents/manifest.json").read_text())
-    anchor = by_scene.get(manifest["anchor_gs"])
-    if anchor is None:
-        print("Data mesh: anchor not found", flush=True)
-        return
-    satellites = [[node, by_scene[node]["State"]["Pid"]]
-                  for node in manifest["nodes"] if node in by_scene
-                  and manifest["nodes"][node]["role"] == "satellite"]
-    configuration = {"anchor_pid": anchor["State"]["Pid"], "satellites": satellites}
-    path = Path(output) / "agents/mesh.json"
-    path.write_text(json.dumps(configuration, indent=2) + "\n")
-    image = anchor["Config"]["Image"]
-    result = _docker("run", "--rm", "--privileged", "--pid", "host", "--network", "host",
-                     "-v", f"{SCRIPTS}:/scripts:ro", "-v", f"{Path(output) / 'agents'}:/out",
-                     "--entrypoint", "python3", image, "/scripts/setup_data_mesh.py",
-                     "/out/mesh.json", check=False)
-    print("Data mesh: {} (rc={})".format(result.stdout.strip(), result.returncode), flush=True)
-    if result.returncode:
-        print(result.stderr[-2000:], flush=True)
-
-
-def follow_attachment(deployment, output, run_output):
-    """Point the anchor's return route at the satellite the UT is attached to.
-
-    The static mesh provides one veth per satellite; the attachment state file
-    is the authority on which of them currently reaches the terminal.  Polling
-    it keeps the ground-to-terminal direction aligned with the same handover
-    that moved the access veth.
-    """
-    mapping_path = Path(output) / "agents/mesh-map.json"
-    if not mapping_path.is_file():
-        return
-    mapping = json.loads(mapping_path.read_text())
-    by_scene = {}
-    for container in deployment.containers().values():
-        identity = container["Config"]["Labels"].get(SCENE_ID_LABEL)
-        if identity is not None:
-            by_scene[identity] = container["Name"].lstrip("/")
-    manifest = json.loads((Path(output) / "agents/manifest.json").read_text())
-    anchor = by_scene.get(manifest["anchor_gs"])
-    if anchor is None:
-        return
-    state = Path(run_output) / "attachment-state.json"
-    current = None
-    while True:
-        try:
-            node = json.loads(state.read_text()).get("node")
-        except (OSError, ValueError):
-            node = None
-        if node and node != current and node in mapping:
-            index = mapping[node]
-            _docker("exec", anchor, "ip", "route", "replace", "192.0.2.0/24",
-                    "via", "10.98.{}.2".format(index), "dev", "ssd{}".format(index),
-                    check=False)
-            current = node
-        time.sleep(0.05)
-
-
 def live_map(scene, deployment, repetition, run_output, store, build):
     if not SHOW_MAP or repetition is None:
         return nullcontext()
@@ -468,7 +403,6 @@ if __name__ == "__main__":
             echo_container = start_echo_server(deployment, build, project)
             if manifest:
                 setup_control_link(deployment, manifest)
-                setup_data_mesh(deployment, output)
             if os.environ.get("SKYSEED_AGENTS", "1") == "1":
                 start_node_agents(deployment, output)
             with Runner(stream, deployment, output=run_output, store=store) as runner:
@@ -483,8 +417,9 @@ if __name__ == "__main__":
                         extra_ground_ips=(ECHO_ADDRESS,),
                         runtime_bundle=runtime_bundle(output) if manifest else None) as attachment:
                     start_echo_client(attachment.container)
-                    threading.Thread(target=follow_attachment,
-                                     args=(deployment, output, run_output), daemon=True).start()
+                    if manifest:
+                        threading.Thread(target=setup_data_path,
+                                         args=(deployment, manifest), daemon=True).start()
                     with live_map(scene, deployment, repetition, run_output, store, build):
                         console.watch(runner)
                         runner.run()

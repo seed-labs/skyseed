@@ -1,7 +1,7 @@
 """Config-driven multi-UT S5 run.
 
 Reads ``agents/manifest.json`` produced by simu.py.  Every UT gets its own
-control veth, data mesh, echo server and TCP probe; the 204-node deployment and
+control veth, echo server and TCP probe; the 204-node deployment and
 the planned handovers are shared.
 """
 from contextlib import ExitStack, nullcontext
@@ -160,17 +160,6 @@ def start_echo_servers(deployment, build, project, manifest, log_root=None):
     return servers
 
 
-def mesh_address(counter, host):
-    """Keep /30 mesh addresses valid past the 8-bit third octet."""
-    if counter < 256:
-        return "10.98.{}.{}".format(counter, host)
-    index = counter - 256
-    subnet = index
-    third = 200 + subnet // 63
-    fourth = 1 + (subnet % 63) * 4 + (host - 1)
-    return "10.98.{}.{}".format(third, fourth)
-
-
 def setup_control_links(deployment, manifest):
     containers = {container["Config"]["Labels"].get(SCENE_ID_LABEL): container
                   for container in deployment.containers().values()
@@ -194,60 +183,6 @@ def setup_control_links(deployment, manifest):
                     "dev", device, check=False)
             _docker(*helper, "-t", pid, "-n", "ip", "link", "set", device, "up", check=False)
         print("Control link {} {} <-> {}".format(ut["ut_id"], sat_iface, ground_iface), flush=True)
-
-
-def setup_data_mesh(deployment, output, manifest):
-    containers = {container["Config"]["Labels"].get(SCENE_ID_LABEL): container
-                  for container in deployment.containers().values()
-                  if container["Config"]["Labels"].get(SCENE_ID_LABEL)}
-    links = []
-    counter = 0
-    for ut_index, ut in enumerate(manifest["uts"]):
-        anchor = containers[ut["anchor_gs"]]
-        for scene_id in ut["satellites"]:
-            satellite = containers.get(scene_id)
-            if satellite is None:
-                continue
-            links.append({
-                "ut": ut["ut_id"],
-                "pool": ut["pool"],
-                "scene_id": scene_id,
-                "sat_pid": satellite["State"]["Pid"],
-                "anchor_pid": anchor["State"]["Pid"],
-                "sat_iface": "ssd{}".format(ut_index + 1),
-                "anchor_iface": "ssd{}".format(counter),
-                "sat_address": mesh_address(counter, 2),
-                "anchor_address": mesh_address(counter, 1),
-                "routes": ["10.150.{}.0/24".format(ut["access_index"])],
-            })
-            counter += 1
-    configuration = {"links": links}
-    path = Path(output) / "agents/mesh.json"
-    path.write_text(json.dumps(configuration, indent=2) + "\n")
-    image = containers[manifest["uts"][0]["anchor_gs"]]["Config"]["Image"]
-    result = _docker("run", "--rm", "--privileged", "--pid", "host", "--network", "host",
-                     "-v", f"{SCRIPTS}:/scripts:ro",
-                     "-v", f"{Path(output) / 'agents'}:/out",
-                     "--entrypoint", "python3", image, "/scripts/setup_data_mesh.py",
-                     "/out/mesh.json", check=False)
-    print("Data mesh: {} (rc={})".format(result.stdout.strip(), result.returncode), flush=True)
-    if result.returncode:
-        print(result.stderr[-2000:], flush=True)
-
-
-def follow_attachment(anchor, state, mapping, pool):
-    current = None
-    while True:
-        try:
-            node = json.loads(Path(state).read_text()).get("node")
-        except (OSError, ValueError):
-            node = None
-        info = mapping.get(node) if node else None
-        if node != current and info is not None:
-            _docker("exec", anchor, "ip", "route", "replace", pool,
-                    "via", info["gateway"], "dev", info["iface"], check=False)
-            current = node
-        time.sleep(0.05)
 
 
 def start_echo_client(container, address, duration=3600, output=None):
@@ -387,7 +322,6 @@ if __name__ == "__main__":
             servers = start_echo_servers(deployment, build, project, manifest,
                                          log_root=run_output / "echo")
             setup_control_links(deployment, manifest)
-            setup_data_mesh(deployment, output, manifest)
             if os.environ.get("SKYSEED_AGENTS", "1") == "1":
                 start_node_agents(deployment, output)
             helper = start_persistent_helper(run_output)
@@ -402,7 +336,6 @@ if __name__ == "__main__":
             with Runner(load_plans(plans), deployment, output=run_output) as runner:
                 console.phase("Runner ready; preparing {} UT attachments".format(
                     len(manifest["uts"])))
-                mesh = json.loads((output / "agents/mesh-map.json").read_text())
                 attachments = []
                 with ExitStack() as stack:
                     containers = {container["Config"]["Labels"].get(SCENE_ID_LABEL):
@@ -434,13 +367,6 @@ if __name__ == "__main__":
                         attachments.append((ut, attachment))
                         start_echo_client(attachment.container, ut["echo_address"],
                                           output=ut_output)
-                        threading.Thread(
-                            target=follow_attachment,
-                            args=(containers[ut["anchor_gs"]],
-                                  ut_output / "attachment-state.json",
-                                  mesh[ut["ut_id"]]["links"],
-                                  ut["service_address"] + "/32" if SLASH32 else ut["pool"]),
-                            daemon=True).start()
                     # Downlink from the anchoring GS must enter the label table:
                     # replies arrive forwarded on the GS access interface, which
                     # the locally-generated (iif lo) injection rules never match.
