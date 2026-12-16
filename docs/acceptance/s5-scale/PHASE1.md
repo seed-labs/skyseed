@@ -921,7 +921,7 @@ per-flow 固定后，新 serving 卫星若不再连该流所选 GS，该流不�
 
 ### 23.6 当前状态
 
-- 工作树未提交（用户要求先不提交）：`src/skyseed/pc/network/routing_model.py`、`src/skyseed/pc/compiler/plan_compiler.py`、`src/skyseed/runner/bpf/versions.py`、`examples/s4_handover/run_multi.py`、`run.py`、`simu.py`、`experiment/ut/routing.py`、`docs/acceptance/s5-scale/PHASE1.md`；删除 `setup_data_mesh.py`、`tests/ut/test_mesh_address.py`。
+- 已提交（v9.4）：`53dbd34` label 前缀/transit、`7d57f72` mesh 移除、`cf8d4e0` perturbation 开关、`33ef707` 文档 §23（Tag `v9.4-s5-20ut-reallabel`）；README 基准更新 `09bae28`；已推送 `feature/ut`（`c8d8c8f..09bae28`）。
 - 计划已按“无 perturbation + transit + 目的前缀”重建；`s5out-32zero/plans` 为当前计划。
 - 清掉了输出目录里遗留的旧 `agents/mesh.json`、`agents/mesh-map.json`（新代码不再生成）。
 - 验证路径：**run_multi.py** 的 1 UT（有/无 mesh 各一次）与 20 UT 基准；**run.py（legacy 单 UT S4 demo）仅做了删除 mesh 的代码改动，尚未重跑验证**（回程改走 `setup_data_path` 线程）。
@@ -934,3 +934,66 @@ per-flow 固定后，新 serving 卫星若不再连该流所选 GS，该流不�
 1. 20 UT 基准结果填入 §23.5；确定新基准的 echoes/duration、max_consecutive_timeouts、reconnect 口径。
 2. V13/V14：多目的 + GS→目的度量 + 多宿主配置（P5-1 前置）。
 3. 再决定是否加回 RegionalGroundOutage；outage 语义按 B（断流）。
+
+## 24. P5-1（候选解锁 + 注册协议）与 V13/V14（多目的静态表）（2026-12-16）
+
+**状态：P5-1 代码/单测/开关验证通过；开关关闭 20 UT 回归通过；V13/V14 数据层与校验通过，运行时多宿主未接线**
+
+### 24.0 决策与开关
+
+- 决策 1 选项 C：保留 bootstrap 归属 anchor；zone 候选 = 最近 top3 ∪ {anchor} 去重（通常 3、极少数 4）。
+- 决策 2/3：候选集再与可达性（ISL）过滤；per-目的排序键 = GS→目的距离/延迟（静态）+ 动态可达性。序表定义：**目的前缀 → 候选 GS 排序列表**。
+- 新开关 **`SKYSEED_MULTI_GS=1`**（默认关）。关闭时 v9.4 行为完全不变（`_prepare_scene` 仍锁定单 anchor；manifest/GS 配置不写 candidates；OFFER 无 candidates）。
+- 原 `SKYSEED_SKIP_PERTURBATION=1` 保持不变。
+
+### 24.1 P5-1 改动
+
+1. `examples/s4_handover/experiment/ut/routing.py`：新增 `zone_candidates(associations, uts)`；开关打开时 `_prepare_scene` 用 base top3 + 各 UT anchor（去重）作为 zone 候选；关闭时走原单 anchor 逻辑（原 `require_distinct_anchors` 冲突检查仅在关闭时保留）。
+2. `examples/s4_handover/experiment/ut/node_configs.py`：
+   - 开关打开时用 `GroundStationZoneRoutingModel(ground_stations_per_zone=env 值)` 计算 zone 候选，写入每个 anchor GS 配置的 `candidates: {ut_id: [gs...]}`；
+   - manifest 每个 UT 增加 `candidates`（排序为 zone 最近 GS 顺序 + 追加不在其中的 anchor）；
+   - 关闭时不写这些字段。
+3. `src/skyseed/ut/protocol.py`：OFFER 的 `candidates` 为可选字段；出现时必须是**非空字符串列表**，否则 `ProtocolError`；不影响旧 OFFER（无 candidates）。
+4. `src/skyseed/ut/agents/gs_service.py`：`on_register` 在 GS 配置有 `candidates[ut]` 时把它加入 OFFER payload。
+5. `src/skyseed/ut/agents/ut_client.py`：`self.candidates` 保存候选表，收到带 candidates 的 OFFER 时记录 `candidates_received` 日志；无字段时行为不变。
+6. `sat_agent.py` 未改：`on_relay_downlink`/`on_relay_uplink` 透传整个 message，不解析 OFFER payload。
+7. 新增测试：`tests/ut/test_protocol.py`（候选可选/类型校验）、`test_gs_service.py`（配置有则带、无则不带）、`test_ut_agent.py`（保存候选表）。
+
+### 24.2 P5-1 验证结果
+
+**开关打开（`SKYSEED_MULTI_GS=1` 生成计划）**：
+- 20 UT manifest：所有 UT `candidates = ["starlink-gateway-ba263972df57", "starlink-gateway-043377894d8f", "starlink-gateway-6be24a15fc6d"]`；3 个候选，包含归属 anchor（anchor 本来就在 top3 内，故去重后 3 个）。
+- anchor GS 配置：`candidates` 含 20 个 UT 的候选表。
+- 计划：`zone-b18-c016` 的 zone push 网关为 3 个候选 GS（均编译出 push/swap/pop_deliver）；3 个候选 GS 的 node 目的也都有完整标签路径（29/32/26 个节点参与）。
+- **OFFER（用真实生成的 GS 配置跑 `GSService.on_register`）**：payload 含 `candidates = [ba263972df57, 043377894d8f, 6be24a15fc6d]`。
+- 1 UT 运行时（multi-on 计划，`run-20261216-174253`）：echoes 79 / reconnect 0，注册/附着/echo 正常。
+- 注意：该 run 的 UT 日志没有 `candidates_received`：预创建 UT 容器运行的是 `skyseed-ut:latest` 镜像内**烘焙的** agent 代码（`_start_agent` 在 ZERO_INJECT 下不执行，runtime bundle 只同步到节点容器），所以 UT 侧新 `on_offer` 未在运行时生效。已通过真实配置的 OFFER payload 检查 + 单测覆盖；**要让运行时 UT 日志出现 `candidates_received`，需重建 `skyseed-ut:latest`（或给预创建 UT 容器同步 runtime bundle）**，列为后续项。
+- 另：1 UT run 后 `s5out-32zero/plans` 仍是 multi-on 计划；已在下一条回归前用默认开关重生成了 switch-off 计划。
+
+**开关关闭 20 UT 回归（`run-20261216-175138`）**：
+- manifest 无 `candidates` 字段；GS 配置无 `candidates` 键。
+- `echo=118,539`、`reconnect=0`、`startup timeout=724`、`mid timeout=0`、`max_all=67`（全为启动期）、`max_mid=0`、20/20 assigned/attached。
+- 对照 v9.4 `118,537 / 0 / 731 / 0 / 68`：差异在启动计时抖动范围（echoes +2、startup −7）；**开关关闭时 v9.4 行为不变**。
+
+**测试**：P5-1 + routing/terminal 相关 59 passed；加入 V13/V14 测试后定向套件 61 passed。
+
+### 24.3 V13/V14：多目的 + GS→目的度量 + 多宿主配置（数据层）
+
+1. 新模块 `examples/s4_handover/experiment/ut/destinations.py`：
+   - `validate_destinations(entries)`：校验并归一化 `{name, prefix, hosts:[{gs, latency_ms}]}`；要求至少 1 个 host、GS 不重复、延迟非负、前缀不重复；hosts 按 `(latency_ms, gs)` 排序；输出带 `multi_hosted` 标志。
+   - `latency_map(table)`：`prefix -> {gs: latency_ms}`，供后续 per-目的排序使用。
+   - `classification(table)`：单宿主/多宿主计数与前缀列表，作验收用。
+2. 新配置 `examples/s4_handover/experiment-s5-20zone-destinations.yaml`（20 UT 场景 + 4 个目的）：
+   - 单宿主 3 个：`10.150.10.10/32`（anchor GS，5 ms）、`10.150.15.10/32`（GS 043377894d8f，6 ms）、`10.150.16.10/32`（GS 6be24a15fc6d，7 ms）；
+   - 多宿主 1 个：`10.170.0.10/32`，3 个 GS 的静态延迟分别为 4/9/14 ms；
+   - 分类结果：`total=4, single_hosted=3, multi_hosted=1`。
+3. 接入：`experiment_config.py` 读取并校验 `destinations`（缺省 `[]`）；`scene.py` 把 `destinations` 写入 `scene.data["experiment"]`；`node_configs.py` 在 destinations 非空时写入 manifest；`build.json` 通过 experiment 保留该表。
+4. 新增测试 `tests/unit/examples/test_destinations.py`：校验 20zone 表的单/多宿主分类、延迟映射、排序与非法输入拒绝；定向套件 61 passed。
+5. **范围说明**：本轮只造数据/配置/校验，未启动多个运行时 echo server，也尚未把多宿主前缀编译到数据面（同一前缀多 GS 需要后续 per-目的选择和标签方案）；序表生成（目的前缀 → 候选 GS 排序，按延迟 + 候选集/ISL 过滤）是下一步，依赖本表。
+
+### 24.4 下一步
+
+1. 重建 `skyseed-ut:latest`（或给预创建 UT 容器同步 runtime bundle），在运行时观察 `candidates_received`。
+2. 用 V13/V14 静态表生成“目的前缀 → 候选 GS 排序”，并与 zone 候选集求交；再进入 per-目的选 GS 的数据面实现（P5-2/3）。
+3. 运行时多目的 echo server + 多宿主前缀支持。
+4. 评估加回 RegionalGroundOutage（outage 语义 B）。
